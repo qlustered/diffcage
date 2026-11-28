@@ -26,9 +26,11 @@ import argparse
 import grp
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -279,6 +281,79 @@ def blob_at(tree, path):
 # ---------------------------------------------------------------------------------------------
 # The conflict-resolving agent
 # ---------------------------------------------------------------------------------------------
+_JSON = json.JSONDecoder()
+
+
+def parse_event(line):
+    """The stream-json event on `line`, or None for other output. Output from the zshrc that
+    doesn't end in a newline (e.g. an escape sequence that sets the terminal's background) gets
+    glued to the front of the first event, so the event may start anywhere on the line."""
+    start = line.find("{")
+    while start >= 0:
+        try:
+            event, end = _JSON.raw_decode(line, start)
+            if isinstance(event, dict) and "type" in event and not line[end:].strip():
+                return event
+        except ValueError:
+            pass
+        start = line.find("{", start + 1)
+    return None
+
+
+def process_tree(root):
+    """`root` and all its descendants, from /proc."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(entry))
+    tree, i = [root], 0
+    while i < len(tree):
+        tree += children.get(tree[i], [])
+        i += 1
+    return tree
+
+
+def running(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def stop_agent(proc):
+    """Stop the agent and everything it started. A zshrc wrapper may run `claude` as another
+    user through sudo, so killing `proc` (the outer zsh) leaves the agent running, and we
+    can't signal the agent itself. So SIGTERM every process in the tree that we may signal
+    (sudo relays it to the agent), then SIGKILL whatever is left."""
+    tree = process_tree(proc.pid)
+    for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 2)):
+        for pid in tree:
+            try:
+                os.kill(pid, sig)
+            except OSError:  # gone already, or another user's process
+                pass
+        deadline = time.time() + grace
+        while time.time() < deadline and any(running(p) for p in tree):
+            time.sleep(0.1)
+    left = [p for p in tree if running(p)]
+    if left:
+        def owner(pid):
+            try:
+                return pwd.getpwuid(os.stat(f"/proc/{pid}").st_uid).pw_name
+            except (OSError, KeyError):
+                return "?"
+        procs = ", ".join(f"{p} ({owner(p)})" for p in left)
+        warn(f"the agent may still be running, as process(es) {procs}. "
+             f"Stop them yourself: sudo kill {' '.join(map(str, left))}")
+
+
 def describe_tool(call, files_dir):
     args = call.get("input") or {}
     target = args.get("file_path") or args.get("path") or args.get("pattern") or ""
@@ -318,23 +393,28 @@ def run_agent(work, files_dir, pr, base, claude_cmd):
     proc = subprocess.Popen(cmd, cwd=files_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             text=True)
     started, tool_calls, result, verified = time.time(), 0, None, False
-    timer = threading.Timer(AGENT_TIMEOUT, proc.kill)
+    timed_out = threading.Event()
+
+    def on_timeout():
+        timed_out.set()
+        stop_agent(proc)
+
+    # A daemon thread, so that die() doesn't wait for it to time out.
+    timer = threading.Timer(AGENT_TIMEOUT, on_timeout)
+    timer.daemon = True
     timer.start()
 
     def abort(msg):
-        proc.kill()
-        proc.wait()
+        timer.cancel()
+        stop_agent(proc)
         die(f"{msg}\n    Not using anything the agent wrote. Resolve by hand with AGENT=0.")
 
     assert proc.stdout is not None
     for line in proc.stdout:
         log.write(line)
-        if not line.startswith("{"):
+        event = parse_event(line)
+        if event is None:
             continue  # shell noise from zshrc, direnv...
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
         kind = event.get("type")
         if kind == "system" and event.get("subtype") == "init":
             tools, mcp, mode = event.get("tools"), event.get("mcp_servers"), event.get("permissionMode")
@@ -355,7 +435,7 @@ def run_agent(work, files_dir, pr, base, claude_cmd):
     proc.wait()
     timer.cancel()
     log.close()
-    if time.time() - started >= AGENT_TIMEOUT:
+    if timed_out.is_set():
         die(f"the agent took longer than {AGENT_TIMEOUT // 60} minutes and was stopped. "
             "Resolve by hand with AGENT=0.")
     with open(guard_log) as f:
