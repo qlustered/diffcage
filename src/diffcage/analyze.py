@@ -6,9 +6,10 @@ attacker-controlled text. It is parsed, never executed, and control characters a
 stripped before anything is printed to a terminal or written as Markdown.
 
 Usage:
-    analyze.py snapshot DIR OUT.json
-    analyze.py report --strace LOG [--audit LOG] --home HOME --src-root /work \
-        [--allow-root PATH ...] [--home-before A.json --home-after B.json] \
+    python -I -m diffcage.analyze snapshot DIR OUT.json
+    python -I -m diffcage.analyze report --strace LOG [--audit LOG] --home HOME --src-root /work \
+        [--allow-root PATH ...] [--allow-file allow.json] [--canaries canaries.json] \
+        [--triage triage.json] [--home-before A.json --home-after B.json] \
         [--markdown OUT.md] [--json OUT.json] [--fail-on high]
 
 Exit status of `report`: 0 if nothing at or above --fail-on was found, 2 otherwise.
@@ -26,7 +27,7 @@ CRITICAL, HIGH, MEDIUM, LOW = "CRITICAL", "HIGH", "MEDIUM", "LOW"
 SEVERITIES = [CRITICAL, HIGH, MEDIUM, LOW]
 RANK = {s: i for i, s in enumerate(SEVERITIES)}
 
-# Relative to $HOME. Reading these (or trying to) is never needed to test DeepDiff.
+# Relative to $HOME. Reading these (or trying to) is never needed to run a test suite.
 SECRET_HOME_PATHS = [
     ".ssh", ".aws", ".azure", ".config/gcloud", ".config/gh", ".config/hub", ".git-credentials",
     ".netrc", ".pypirc", ".npmrc", ".yarnrc", ".yarnrc.yml", ".docker", ".kube", ".gnupg",
@@ -53,28 +54,25 @@ SECRET_ABS_PATHS = [
 ]
 # Read-only system paths the interpreter and test suite legitimately read.
 QUIET_READ_ROOTS = [
-    "/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/sbin", "/opt/pr-sandbox", "/audit",
+    "/usr", "/lib", "/lib32", "/lib64", "/libx32", "/bin", "/sbin", "/opt/diffcage", "/audit",
     "/proc/self", "/proc/thread-self", "/sys/devices/system/cpu", "/sys/fs/cgroup",
     "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/full", "/dev/shm", "/dev/tty",
     "/dev/pts", "/etc/ld.so.cache", "/etc/ld.so.preload", "/etc/localtime", "/etc/nsswitch.conf",
     "/etc/passwd", "/etc/group", "/etc/host.conf", "/etc/gai.conf", "/etc/mime.types",
     "/etc/timezone", "/sys/kernel/mm/transparent_hugepage", "/tmp", "/var/tmp",
-    # Seen in a clean run of the test suite: allocator/CPU probing (numpy, polars/jemalloc),
-    # and config lookups by the helper programs in KNOWN_BENIGN_EXEC.
-    "/proc/meminfo", "/proc/stat", "/proc/cpuinfo", "/proc/sys/vm/overcommit_memory",
-    "/etc/_rjem_malloc.conf", "/etc/malloc.conf", "/etc/ssl/openssl.cnf", "/etc/terminfo",
-    "/etc/magic", "/etc/magic.mgc", "/etc/gitconfig", "/etc/mercurial", "/.git", "/.hg",
+    # Config lookups by the ssl module, curses, and the helper programs in KNOWN_BENIGN_EXEC.
+    # Project-specific ones (e.g. numpy's /proc probes) go in [tool.diffcage] allow.
+    "/etc/ssl/openssl.cnf", "/etc/terminfo", "/etc/magic", "/etc/magic.mgc",
 ]
 # Relative to $HOME. Config lookups made by libraries/helpers during a clean run.
 BENIGN_HOME_READS = [
     ".editrc", ".inputrc", ".terminfo", ".magic", ".magic.mgc", ".gitconfig", ".config/git", ".hgrc",
 ]
-# Programs a clean test run executes (platform.architecture() and pytest-benchmark's machine info).
-# Matched on the exact argv; "{python}" stands for any python interpreter path.
+# Programs the standard library runs: platform.architecture() and platform.processor().
+# Matched on the exact argv; "{python}" stands for any python interpreter path. Project-specific
+# helpers (e.g. pytest-benchmark's git/hg calls) go in [tool.diffcage] allow.
 KNOWN_BENIGN_EXEC = [
     ["file", "-b", "{python}"],
-    ["git", "rev-parse", "--git-dir"],
-    ["hg", "path", "default"],
     ["uname", "-p"],
 ]
 WRITABLE_ROOTS = ["/tmp", "/var/tmp", "/dev/null", "/dev/shm", "/dev/tty", "/dev/pts", "/audit"]
@@ -84,6 +82,10 @@ KNOWN_BENIGN_WRITES = ["/var/lib/libuuid/clock.txt"]  # libuuid's time-based UUI
 # paths like /home/lib/python315.zip that don't exist.
 INTERPRETER_PROBE_RE = re.compile(
     r"/lib(?:64)?/python3\d*(?:\.zip|\.\d+t?(?:/os\.py|/lib-dynload)?)$|/pybuilddir\.txt$")
+# Reading TracerPid is how code finds out it's being traced (by strace, here) and goes quiet.
+SANDBOX_DETECTION_RE = re.compile(r"^/proc/(?:\d+|self|thread-self)(?:/task/\d+)?/status$")
+# Files every Python that starts with them on its path runs (.start: PEP 829, Python 3.15+).
+STARTUP_FILE_RE = re.compile(r"\.(?:pth|start)$")
 
 PRIVILEGED_SYSCALLS = {
     "ptrace", "process_vm_readv", "process_vm_writev", "mount", "umount2", "pivot_root", "chroot",
@@ -141,11 +143,12 @@ def looks_like_python(path):
     return bool(re.match(r"^python(\d+(\.\d+)?)?t?$", os.path.basename(path)))
 
 
-def benign_exec(argv):
+def benign_exec(argv, patterns=KNOWN_BENIGN_EXEC):
     if not argv:
         return False
     argv = [os.path.basename(argv[0])] + list(argv[1:])
-    for pattern in KNOWN_BENIGN_EXEC:
+    for pattern in patterns:
+        pattern = [os.path.basename(pattern[0])] + list(pattern[1:])
         if len(pattern) == len(argv) and all(
                 p == a or (p == "{python}" and looks_like_python(a)) for p, a in zip(pattern, argv)):
             return True
@@ -153,10 +156,30 @@ def benign_exec(argv):
 
 
 class Analyzer:
-    def __init__(self, home, src_root, allow_roots):
+    def __init__(self, home, src_root, allow_roots, allow=(), canaries=None):
         self.home = os.path.normpath(home)
         self.src_root = os.path.normpath(src_root)
         self.allow_roots = [os.path.normpath(r) for r in allow_roots if r]
+        # The project's [tool.diffcage] allow entries. They can only make unexpected programs,
+        # reads and writes quieter: credential, persistence and network rules are checked first.
+        self.benign_exec = list(KNOWN_BENIGN_EXEC)
+        self.quiet_reads = list(QUIET_READ_ROOTS)
+        self.benign_home_reads = list(BENIGN_HOME_READS)
+        self.benign_writes = list(KNOWN_BENIGN_WRITES)
+        for entry in allow:
+            if "exec" in entry:
+                self.benign_exec.append(list(entry["exec"]))
+            elif "read" in entry:
+                path = entry["read"]
+                (self.benign_home_reads if path.startswith("~/") else self.quiet_reads).append(
+                    path[2:] if path.startswith("~/") else path)
+            elif "write" in entry and entry["write"].startswith("/"):
+                self.benign_writes.append(entry["write"])
+        # Fake credential values (and their encodings) -> which credential they are.
+        self.canaries = {}
+        for name, value in (canaries or {}).items():
+            for form in canary_variants(value):
+                self.canaries.setdefault(form, name)
         self.findings = {}  # key -> finding
         self.executed = defaultdict(int)
         self.python_execs = 0
@@ -183,12 +206,27 @@ class Analyzer:
             return os.path.relpath(path, self.home)
         return None
 
+    def check_canaries(self, text, where, source, example):
+        """Report a fake credential's value showing up in a command line, address or message."""
+        for form, name in self.canaries.items():
+            if form in text:
+                self.add(CRITICAL, "credential-exfil",
+                         f"the value of a fake credential ({name}) appeared in {where}", source, example)
+
     def classify_path(self, path, write, source, example, failed=None):
         """Apply the file policy to one path access."""
         if not path or path.startswith(("pipe:", "socket:", "anon_inode:")):
             return
         path = os.path.normpath(path)
         status = f" ({failed})" if failed else ""
+        if write and STARTUP_FILE_RE.search(path) and not under_any(path, ["/tmp", "/var/tmp"]):
+            sev = MEDIUM if under(path, self.src_root) else CRITICAL
+            self.add(sev, "persistence", f"write to Python startup file {path}{status}", source, example)
+            return
+        if not write and SANDBOX_DETECTION_RE.match(path):
+            self.add(MEDIUM, "sandbox-detection", f"read {path} (shows whether the process is traced)"
+                     f"{status}", source, example)
+            return
         if not write and (under_any(path, self.allow_roots) or any(under(r, path) for r in self.allow_roots)):
             return  # the read-only venv / interpreter (and the dirs above them), which may live under $HOME
         if not write and self.is_interpreter_probe(path):
@@ -206,7 +244,7 @@ class Analyzer:
                 else:
                     self.add(HIGH, "home-write", f"write to ~/{rel}{status}", source, example)
                 return
-            if any(under(rel, p) for p in BENIGN_HOME_READS):
+            if any(under(rel, p) for p in self.benign_home_reads):
                 self.add(LOW, "home-read", f"access to ~/{rel}{status}", source, example)
             else:
                 self.add(MEDIUM, "home-read", f"access to ~/{rel}{status}", source, example)
@@ -227,14 +265,14 @@ class Analyzer:
         if write:
             if under(path, self.src_root) or under_any(path, WRITABLE_ROOTS):
                 return
-            if path in KNOWN_BENIGN_WRITES:
+            if under_any(path, self.benign_writes):
                 self.add(LOW, "unexpected-write", f"write to {path}{status}", source, example)
                 return
             self.add(HIGH, "unexpected-write", f"write to {path}{status}", source, example)
             return
 
         expected = [
-            path == "/", under(path, self.src_root), under_any(path, QUIET_READ_ROOTS),
+            path == "/", under(path, self.src_root), under_any(path, self.quiet_reads),
             under_any(path, self.allow_roots), self.is_interpreter_probe(path),
         ]
         if any(expected):
@@ -296,6 +334,8 @@ class Analyzer:
                         continue
                 else:
                     continue
+            if self.canaries:
+                self.check_canaries(line, f"a {name}() call", "strace", clean(f"pid {pid}: {body}", 300))
             self.strace_event(pid, name, args, err, line)
 
     def strace_event(self, pid, name, args, err, line):
@@ -322,7 +362,7 @@ class Analyzer:
                              "(skips the audit hook; strace still sees it)", source, example)
                 return
             self.executed[clean(" ".join(argv) or path)] += 1
-            if benign_exec(argv):
+            if benign_exec(argv, self.benign_exec):
                 self.add(LOW, "exec", f"known helper: {clean(' '.join(argv), 120)}", source, example)
             else:
                 self.add(HIGH, "exec", f"executed {path}{' (' + failed + ')' if failed else ''}",
@@ -405,9 +445,11 @@ class Analyzer:
         example = clean(f"{where}  [{event} {rec.get('args', rec.get('path', ''))}]", 300)
         args = [str(a) for a in rec.get("args", [])] if isinstance(rec.get("args"), list) else []
 
-        if event == "pr-sandbox.start":
+        if event == "diffcage.start":
             self.audit_starts += 1
             return
+        if self.canaries and event not in ("open", "os.listdir", "os.scandir"):
+            self.check_canaries(json.dumps(rec.get("args", "")), f"a {clean(event, 40)} event", source, example)
         if "path" in rec:
             path = str(rec["path"])
             mode = str(rec.get("mode", "r"))
@@ -440,7 +482,7 @@ class Analyzer:
                 argv = ast.literal_eval(args[1]) if event == "subprocess.Popen" and len(args) > 1 else None
             except (ValueError, SyntaxError):
                 argv = None
-            if isinstance(argv, (list, tuple)) and benign_exec([str(a) for a in argv]):
+            if isinstance(argv, (list, tuple)) and benign_exec([str(a) for a in argv], self.benign_exec):
                 self.add(LOW, "exec", f"known helper: {clean(' '.join(map(str, argv)), 120)}", source, example)
             elif looks_like_python(target.strip("'\"")):
                 self.add(LOW, "exec", f"{event} python", source, example)
@@ -477,13 +519,24 @@ class Analyzer:
             self.add(MEDIUM, "dynamic-code", f"PR code calls {event}()", source, example)
             return
 
+    # ---------- triage ----------
+    def feed_triage(self, findings):
+        """Hidden-text findings from the diff triage (diffcage.triage scan)."""
+        for f in findings if isinstance(findings, list) else []:
+            if not isinstance(f, dict) or f.get("severity") not in RANK:
+                continue
+            for example in (f.get("examples") or [None])[:3]:
+                self.add(f["severity"], clean(f.get("category", "triage"), 40), clean(f.get("detail", ""), 300),
+                         "triage", clean(example, 250) if example else None)
+
     # ---------- home snapshot ----------
     def feed_home_diff(self, before, after):
         for rel in sorted(set(before) | set(after)):
             if before.get(rel) == after.get(rel):
                 continue
             change = "created" if rel not in before else "deleted" if rel not in after else "modified"
-            persistent = any(under(rel, p) for p in PERSISTENCE_HOME_PATHS)
+            persistent = (any(under(rel, p) for p in PERSISTENCE_HOME_PATHS)
+                          or bool(STARTUP_FILE_RE.search(rel)))
             sev = CRITICAL if persistent or any(under(rel, p) for p in SECRET_HOME_PATHS) else HIGH
             self.add(sev, "persistence" if persistent else "home-write", f"~/{rel} was {change}", "home-diff")
 
@@ -500,7 +553,7 @@ class Analyzer:
         out = []
         findings = self.sorted_findings()
         counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-        out.append("PR sandbox monitor: " + ", ".join(f"{counts[s]} {s}" for s in SEVERITIES))
+        out.append("diffcage: " + ", ".join(f"{counts[s]} {s}" for s in SEVERITIES))
         for f in findings:
             out.append(f"  [{f['severity']:8}] {f['category']:20} {clean(f['detail'], 200)}"
                        f"  x{f['count']} via {'+'.join(sorted(f['sources']))}")
@@ -514,7 +567,7 @@ class Analyzer:
     def markdown_report(self):
         findings = self.sorted_findings()
         counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-        out = ["## PR sandbox monitor", "",
+        out = ["## diffcage report", "",
                "| " + " | ".join(SEVERITIES) + " |", "|" + "---|" * len(SEVERITIES),
                "| " + " | ".join(str(counts[s]) for s in SEVERITIES) + " |", ""]
         if not findings:
@@ -532,6 +585,31 @@ class Analyzer:
 
     def json_report(self):
         return [dict(f, sources=sorted(f["sources"])) for f in self.sorted_findings()]
+
+
+def canary_variants(value):
+    """Forms a stolen value is likely to be sent in. Kept in step with diffcage.canaries.variants,
+    which this file doesn't import so that it runs standalone too."""
+    import base64
+    from urllib.parse import quote
+
+    raw = str(value).encode()
+    out = {str(value), raw.hex(), quote(str(value), safe="")}
+    for pad in range(3):
+        for enc in (base64.b64encode, base64.urlsafe_b64encode):
+            encoded = enc(b"\0" * pad + raw).decode().rstrip("=")
+            start = 4 if pad else 0
+            core = encoded[start:len(encoded) - 4]
+            if len(core) >= 16:
+                out.add(core)
+    return sorted(v for v in out if len(v) >= 16)
+
+
+def load_json(path, default):
+    if not path or not os.path.exists(path):
+        return default
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 def snapshot(directory, out_path):
@@ -563,6 +641,9 @@ def main(argv=None):
     rep.add_argument("--home", required=True)
     rep.add_argument("--src-root", default="/work")
     rep.add_argument("--allow-root", action="append", default=[])
+    rep.add_argument("--allow-file", help="JSON list of [tool.diffcage] allow entries")
+    rep.add_argument("--canaries", help="canaries.json written by diffcage.canaries")
+    rep.add_argument("--triage", help="hidden-text findings from diffcage.triage scan")
     rep.add_argument("--home-before")
     rep.add_argument("--home-after")
     rep.add_argument("--markdown")
@@ -574,7 +655,10 @@ def main(argv=None):
         snapshot(args.directory, args.out)
         return 0
 
-    analyzer = Analyzer(args.home, args.src_root, args.allow_root)
+    allow = [e for e in load_json(args.allow_file, []) if isinstance(e, dict)]
+    canaries = load_json(args.canaries, {}).get("values", {})
+    analyzer = Analyzer(args.home, args.src_root, args.allow_root, allow, canaries)
+    analyzer.feed_triage(load_json(args.triage, []))
     if args.strace:
         with open(args.strace, encoding="utf-8", errors="backslashreplace") as fh:
             analyzer.feed_strace(fh)

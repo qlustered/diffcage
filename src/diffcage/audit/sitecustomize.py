@@ -1,4 +1,4 @@
-"""PR sandbox audit hook (PEP 578).
+"""diffcage audit hook (PEP 578).
 
 This file is put first on PYTHONPATH inside the sandbox, so every Python process
 started there (pytest, multiprocessing workers, subprocesses that don't pass -I/-S)
@@ -19,17 +19,19 @@ import sys
 import threading
 from typing import TextIO
 
-_LOG_PATH = os.environ.get("PR_SANDBOX_AUDIT_LOG")
-_SRC_ROOT = os.environ.get("PR_SANDBOX_SRC_ROOT", "/work").rstrip("/") + "/"
+_LOG_PATH = os.environ.get("DIFFCAGE_AUDIT_LOG")
+_SRC_ROOT = os.environ.get("DIFFCAGE_SRC_ROOT", "/work").rstrip("/") + "/"
 
 # Paths the code under test is expected to touch. Opens under these prefixes are not logged.
 _QUIET_PREFIXES = tuple(
     p.rstrip("/") + "/"
     for p in {
-        _SRC_ROOT, "/tmp", "/usr", "/lib", "/lib64", "/opt/pr-sandbox", "/audit",
+        _SRC_ROOT, "/tmp", "/usr", "/lib", "/lib64", "/opt/diffcage", "/audit",
         sys.prefix, sys.base_prefix, os.path.realpath(sys.base_prefix),
     }
 ) + ("/dev/null", "/dev/urandom", "/proc/self/", "/sys/devices/system/cpu/", "/sys/fs/cgroup/")
+# Logged even though they're under a quiet prefix: reading TracerPid tells code it's being traced.
+_ALWAYS_LOG = ("/proc/self/status", "/proc/thread-self/status")
 
 _NETWORK_EVENTS = {
     "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg",
@@ -173,7 +175,7 @@ def _handle(event, args):
     record: dict[str, object]
     if event in _PATH_EVENTS:
         path = _path_of(args)
-        if path is None or path.startswith(_QUIET_PREFIXES):
+        if path is None or (path.startswith(_QUIET_PREFIXES) and path not in _ALWAYS_LOG):
             return
         record = {"path": path}
         if event == "open" and len(args) > 1:
@@ -223,7 +225,7 @@ def _install():
         return
     sys.addaudithook(_hook)
     # Lets the analyzer notice when Python ran but the log stayed empty (hook bypassed or log wiped).
-    _emit({"event": "pr-sandbox.start", "pid": os.getpid(), "argv": list(getattr(sys, "argv", []))[:6]})
+    _emit({"event": "diffcage.start", "pid": os.getpid(), "argv": list(getattr(sys, "argv", []))[:6]})
 
 
 _install()

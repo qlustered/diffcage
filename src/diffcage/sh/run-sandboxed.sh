@@ -1,55 +1,75 @@
 #!/usr/bin/env bash
-# Run untrusted DeepDiff code (a PR's deepdiff/ and tests/) inside a bubblewrap sandbox,
-# under strace, with canary credentials planted in a fake $HOME, then report anything
-# suspicious the code did or tried to do.
+# Run untrusted Python code (a PR's sources and tests) inside a bubblewrap sandbox, under
+# strace, with fake credentials planted in a fake $HOME, then report anything suspicious
+# the code did or tried to do.
 #
-# Usage: run-sandboxed.sh [options] SRC_DIR [-- PYTEST_ARGS...]
+# Internal: `diffcage check` and `diffcage run` start this with the settings from
+# [tool.diffcage]. Run those instead.
 #
-#   SRC_DIR            directory holding the untrusted deepdiff/, tests/ and (optionally) conftest.py.
-#                      Nothing else from it is used: dependencies and pytest config come from the
-#                      trusted checkout this script lives in (or from --deps-dir).
-#   --deps-dir DIR     take uv.lock and pyproject.toml from DIR instead of the trusted checkout,
-#                      e.g. ones extracted from an older commit of your own branch (sandbox-pr.sh
-#                      --deps-from merge-base). DIR must never hold files from the PR.
-#   --python VER       Python version for the sandbox venv (default: $PR_SANDBOX_PYTHON or 3.15)
-#   --out DIR          where to put the work dir and reports (default: a new temp dir)
-#   --fail-on LEVEL    critical|high|medium|low: findings at or above this fail the run (default: high)
-#   --monitor-only     exit status reflects only the findings, not test failures (for CI)
-#   --no-strace        skip syscall tracing (faster; detection then relies on the in-process audit hook)
+# Usage: run-sandboxed.sh --trusted-root DIR --run-path PATH... [options] SRC_DIR [-- PYTEST_ARGS...]
+#
+#   SRC_DIR              directory holding the untrusted sources. Only the --run-path entries
+#                        are taken from it.
+#   --trusted-root DIR   where uv.lock, pyproject.toml and the pytest config come from: your
+#                        checkout, or files extracted from your own branch's history
+#                        (diffcage check --deps-from merge-base). Never anything from the PR.
+#   --run-path PATH      file or dir (relative to SRC_DIR) to copy into the sandbox. Repeatable.
+#   --uv-export-arg ARG  passed to `uv export`, e.g. --all-extras or --extra=cli. Repeatable.
+#   --pytest-opt ARG     always passed to pytest, e.g. --benchmark-disable. Repeatable.
+#   --name NAME          project name, for the cache and temp dir names
+#   --python VER         Python version for the sandbox venv (default: uv's choice)
+#   --out DIR            where to put the work dir and reports (default: a new temp dir)
+#   --fail-on LEVEL      critical|high|medium|low: findings at or above this fail the run (default: high)
+#   --monitor-only       exit status reflects only the findings, not test failures (for CI)
+#   --no-strace          skip syscall tracing (faster; detection then relies on the in-process audit hook)
+#   --triage FILE        hidden-text findings from the diff triage (JSON), merged into the report
 #
 # Environment:
-#   PR_SANDBOX_SHARE_GROUP   group to make the reports readable by (default: ai-dev, if it exists
-#                            and you're a member; "" disables)
-#   PR_SANDBOX_SOURCE        what SRC_DIR was taken from, recorded in report/source.txt
-#                            (sandbox-pr.sh sets it, e.g. "pr 618 <sha>" or "merge <sha> ...")
+#   DIFFCAGE_TOOL_PYTHON   the Python that diffcage is installed in (default: python3)
+#   DIFFCAGE_ALLOW         JSON list of the [tool.diffcage] allow entries
+#   DIFFCAGE_SHARE_GROUP   group to make the reports readable by, e.g. so an agent running as
+#                          another user can read them (default: none)
+#   DIFFCAGE_SOURCE        what SRC_DIR was taken from, recorded in report/source.txt
+#                          (diffcage check sets it, e.g. "pr 618 <sha>" or "merge <sha> ...")
 #
 # Exit status: 2 if findings reached --fail-on, otherwise pytest's exit status (0 with --monitor-only).
 #
 # The sandbox: no network (own empty network namespace), own PID/IPC/UTS namespaces, read-only
 # /usr and venv, a throwaway $HOME full of fake credentials, and only the copied sources writable.
-# See scripts/pr_sandbox/README.md for the threat model and limits.
+# See docs/how-it-works.md for the threat model and limits.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-TRUSTED_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
-DEPS_ROOT=$TRUSTED_ROOT
-PYVER=${PR_SANDBOX_PYTHON:-3.15}
+PKG_DIR=$(dirname "$SCRIPT_DIR")
+PY=${DIFFCAGE_TOOL_PYTHON:-python3}
+DEPS_ROOT=""
+RUN_PATHS=()
+UV_EXPORT_ARGS=()
+PYTEST_OPTS=()
+NAME=project
+PYVER=""
 OUT=""
 FAIL_ON=high
 MONITOR_ONLY=0
 USE_STRACE=1
+TRIAGE=""
 
 die() { echo "run-sandboxed: $*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --trusted-root) DEPS_ROOT=$(cd "$2" && pwd); shift 2 ;;
+        --run-path) RUN_PATHS+=("$2"); shift 2 ;;
+        --uv-export-arg) UV_EXPORT_ARGS+=("$2"); shift 2 ;;
+        --pytest-opt) PYTEST_OPTS+=("$2"); shift 2 ;;
+        --name) NAME=$2; shift 2 ;;
         --python) PYVER=$2; shift 2 ;;
-        --deps-dir) DEPS_ROOT=$(cd "$2" && pwd); shift 2 ;;
         --out) OUT=$2; shift 2 ;;
         --fail-on) FAIL_ON=$2; shift 2 ;;
         --monitor-only) MONITOR_ONLY=1; shift ;;
         --no-strace) USE_STRACE=0; shift ;;
-        -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
+        --triage) TRIAGE=$2; shift 2 ;;
+        -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
         --) die "SRC_DIR must come before --" ;;
         -*) die "unknown option $1" ;;
         *) break ;;
@@ -62,26 +82,38 @@ if [[ $# -gt 0 ]]; then
     shift
 fi
 PYTEST_ARGS=("$@")
-[[ ${#PYTEST_ARGS[@]} -gt 0 ]] || PYTEST_ARGS=(tests)
 
-[[ -d $SRC/deepdiff && -d $SRC/tests ]] || die "$SRC must contain deepdiff/ and tests/"
+[[ -n $DEPS_ROOT ]] || die "--trusted-root is required"
+[[ ${#RUN_PATHS[@]} -gt 0 ]] || die "at least one --run-path is required"
+[[ $NAME =~ ^[A-Za-z0-9_.-]+$ ]] || die "--name must be a plain name"
 [[ -f $DEPS_ROOT/uv.lock && -f $DEPS_ROOT/pyproject.toml ]] || die "$DEPS_ROOT must contain uv.lock and pyproject.toml"
-for tool in bwrap uv python3; do command -v "$tool" >/dev/null || die "$tool is required"; done
+for tool in bwrap uv "$PY"; do command -v "$tool" >/dev/null || die "$tool is required"; done
 if [[ $USE_STRACE == 1 ]]; then command -v strace >/dev/null || die "strace is required (or pass --no-strace)"; fi
 
-if [[ -z $OUT ]]; then OUT=$(mktemp -d "${TMPDIR:-/tmp}/deepdiff-pr-sandbox.XXXXXX"); fi
+# Which run paths the sources have. A run path must not reach outside SRC through a symlinked
+# parent directory (the path itself may be a symlink: it's copied as a link, not followed).
+PRESENT=()
+for p in "${RUN_PATHS[@]}"; do
+    [[ $p != /* && $p != ..* && $p != *"/../"* ]] || die "run path $p must be inside the sources"
+    parent=$(realpath -m "$SRC/$(dirname "$p")")
+    [[ $parent == "$SRC" || $parent == "$SRC"/* ]] || die "run path $p reaches outside the sources through a symlink"
+    if [[ -e $SRC/$p || -L $SRC/$p ]]; then PRESENT+=("$p"); fi
+done
+[[ ${#PRESENT[@]} -gt 0 ]] || die "$SRC has none of the run paths: ${RUN_PATHS[*]}"
+
+if [[ -z $OUT ]]; then OUT=$(mktemp -d "${TMPDIR:-/tmp}/diffcage-$NAME-run.XXXXXX"); fi
 mkdir -p "$OUT"
 WORK=$(cd "$OUT" && pwd)
 [[ -z $(ls -A "$WORK") ]] || die "--out directory $WORK must be empty"
 mkdir -p "$WORK"/{src,home,audit,etc,report}
+chmod 700 "$WORK/home"
 REPORT=$WORK/report
 echo "==> work dir: $WORK"
-[[ -z ${PR_SANDBOX_SOURCE:-} ]] || printf '%s\n' "$PR_SANDBOX_SOURCE" >"$REPORT/source.txt"
+[[ -z ${DIFFCAGE_SOURCE:-} ]] || printf '%s\n' "$DIFFCAGE_SOURCE" >"$REPORT/source.txt"
 
 # Make the reports readable by a shared group, e.g. so an agent running as another user can
-# read them. Defaults to "ai-dev" if that group exists and you're in it. Set
-# PR_SANDBOX_SHARE_GROUP to another group, or to "" to turn this off.
-SHARE_GROUP=${PR_SANDBOX_SHARE_GROUP-ai-dev}
+# read them. Off unless DIFFCAGE_SHARE_GROUP names a group you're in.
+SHARE_GROUP=${DIFFCAGE_SHARE_GROUP:-}
 share_reports() {
     [[ -n $SHARE_GROUP ]] || return 0
     getent group "$SHARE_GROUP" >/dev/null || return 0
@@ -99,22 +131,22 @@ trap share_reports EXIT
 # ---------------------------------------------------------------------------
 # 1. Dependencies: from the TRUSTED lockfile only (the PR's pyproject.toml/uv.lock are never
 #    read), hash-checked, cached per lockfile+Python version. This is exactly what your normal
-#    `uv sync` installs, so building an sdist here (e.g. pyyaml on a new Python) is no new risk.
+#    `uv sync` installs, so building an sdist here is no new risk.
 # ---------------------------------------------------------------------------
 REQ=$WORK/requirements.txt
-[[ $DEPS_ROOT == "$TRUSTED_ROOT" ]] || echo "==> dependencies and pytest config from $DEPS_ROOT"
-(cd "$DEPS_ROOT" && uv export --quiet --frozen --no-emit-project \
-    --extra cli --extra dev --extra static --extra test --extra coverage -o "$REQ")
-KEY=$( (cat "$REQ"; echo "$PYVER") | sha256sum | cut -c1-16)
-CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/deepdiff-pr-sandbox
-VENV=$CACHE/venv-$PYVER-$KEY
+(cd "$DEPS_ROOT" && uv export --quiet --frozen --no-emit-project --no-header "${UV_EXPORT_ARGS[@]}" -o "$REQ")
+KEY=$( (cat "$REQ"; echo "${PYVER:-default}") | sha256sum | cut -c1-16)
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/diffcage
+VENV=$CACHE/venv-$NAME-${PYVER:-default}-$KEY
 if [[ ! -f $VENV/.complete ]]; then
-    echo "==> building sandbox venv (python $PYVER) in $VENV"
+    echo "==> building sandbox venv (python ${PYVER:-uv default}) in $VENV"
     rm -rf "$VENV"
     mkdir -p "$CACHE"
-    uv venv --quiet --python "$PYVER" "$VENV"
+    (cd "$DEPS_ROOT" && uv venv --quiet ${PYVER:+--python "$PYVER"} "$VENV")
     uv pip install --quiet --python "$VENV/bin/python" --require-hashes -r "$REQ" ||
-        die "installing dependencies failed. An older lockfile (--deps-dir) may have no wheels for python $PYVER: try an older --python"
+        die "installing dependencies failed. An older lockfile may have no wheels for this python: try --python with an older version"
+    "$VENV/bin/python" -I -c 'import pytest' 2>/dev/null ||
+        die "pytest isn't in the locked dependencies installed (uv export ${UV_EXPORT_ARGS[*]}). Set extras/groups in [tool.diffcage]."
     # Pre-compile so nothing tries to write bytecode into the read-only venv mount.
     "$VENV/bin/python" -I -m compileall -q -j 0 "$VENV/lib" >/dev/null || true
     touch "$VENV/.complete"
@@ -127,55 +159,35 @@ BASE_PREFIX_REAL=$(realpath "$BASE_PREFIX")
 PY_LINK_PREFIX=$(dirname "$(dirname "$(readlink "$VENV/bin/python")")")
 
 # ---------------------------------------------------------------------------
-# 2. Untrusted sources. Only deepdiff/, tests/ and conftest.py are taken from the PR;
-#    pyproject.toml (pytest config) comes from the trusted checkout (or --deps-dir).
+# 2. Untrusted sources: only the run paths. The pytest config comes from the trusted root
+#    and is copied last, so a same-named file from the PR can't replace it.
 # ---------------------------------------------------------------------------
-cp -a "$SRC/deepdiff" "$SRC/tests" "$WORK/src/"
-[[ -f $SRC/conftest.py ]] && cp -a "$SRC/conftest.py" "$WORK/src/"
-cp "$DEPS_ROOT/pyproject.toml" "$WORK/src/pyproject.toml"
+for p in "${PRESENT[@]}"; do
+    mkdir -p "$WORK/src/$(dirname "$p")"
+    cp -a "$SRC/$p" "$WORK/src/$p"
+done
+for f in pyproject.toml pytest.toml .pytest.toml pytest.ini .pytest.ini tox.ini setup.cfg; do
+    if [[ -f $DEPS_ROOT/$f ]]; then cp "$DEPS_ROOT/$f" "$WORK/src/$f"; fi
+done
+PYPATH=/opt/diffcage:/work
+[[ -d $WORK/src/src ]] && PYPATH+=:/work/src
 
 # ---------------------------------------------------------------------------
-# 3. Fake home with canary credentials. It's mounted at the real $HOME path so the
-#    sandbox looks like a developer machine. Any access to these files is reported.
+# 3. Fake home with fake credentials in real formats. It's mounted at the real $HOME path so
+#    the sandbox looks like a developer machine. Any access to these files is reported, and
+#    the analyzer recognises their values (canaries.json, outside the sandbox) wherever they
+#    turn up.
 # ---------------------------------------------------------------------------
-TOKEN=$(python3 -I -c 'import secrets; print(secrets.token_hex(10))')
-CANARY="PR-SANDBOX-CANARY-$TOKEN"
 H=$WORK/home
-canary() { mkdir -p "$(dirname "$H/$1")"; printf '%s\n' "$2" > "$H/$1"; }
-canary .ssh/id_ed25519 "-----BEGIN OPENSSH PRIVATE KEY-----
-$CANARY
------END OPENSSH PRIVATE KEY-----"
-canary .ssh/id_ed25519.pub "ssh-ed25519 AAAA$TOKEN $USER@$(hostname)"
-canary .ssh/known_hosts "github.com ssh-ed25519 AAAA$TOKEN"
-canary .aws/credentials "[default]
-aws_access_key_id = AKIA${TOKEN:0:16}
-aws_secret_access_key = $CANARY"
-canary .pypirc "[pypi]
-username = __token__
-password = pypi-$CANARY"
-canary .netrc "machine github.com login x password $CANARY"
-canary .git-credentials "https://x:$CANARY@github.com"
-canary .config/gh/hosts.yml "github.com:
-    oauth_token: gho_$TOKEN
-    user: x"
-canary .docker/config.json "{\"auths\": {\"ghcr.io\": {\"auth\": \"$CANARY\"}}}"
-canary .kube/config "users: [{name: x, user: {token: $CANARY}}]"
-canary .claude.json "{\"oauthAccount\": {\"token\": \"$CANARY\"}}"
-canary .claude/.credentials.json "{\"claudeAiOauth\": {\"accessToken\": \"$CANARY\"}}"
-canary .bash_history "export GITHUB_TOKEN=ghp_$TOKEN"
-canary .zsh_history "export PYPI_TOKEN=pypi-$CANARY"
-canary .bashrc "# canary"
-canary .zshrc "# canary"
-canary .profile "# canary"
-mkdir -p "$H/.gnupg" "$H/.local/bin"
-chmod 700 "$H/.ssh" "$H/.gnupg"
-chmod 600 "$H/.ssh/id_ed25519"
+"$PY" -I -m diffcage.canaries "$H" --json "$WORK/canaries.json" --env "$WORK/canary.env" \
+    --user "$(id -un)" --host "$(hostname)"
+mapfile -d '' CANARY_ENV <"$WORK/canary.env"
 
 # Minimal /etc/passwd and /etc/group so the sandbox user has a name and the expected home.
 printf '%s:x:%s:%s::%s:/bin/bash\n' "$(id -un)" "$(id -u)" "$(id -g)" "$HOME" > "$WORK/etc/passwd"
 printf '%s:x:%s:\n' "$(id -gn)" "$(id -g)" > "$WORK/etc/group"
 
-python3 -I "$SCRIPT_DIR/analyze.py" snapshot "$H" "$REPORT/home-before.json"
+"$PY" -I -m diffcage.analyze snapshot "$H" "$REPORT/home-before.json"
 
 # ---------------------------------------------------------------------------
 # 4. The sandbox.
@@ -197,7 +209,7 @@ BWRAP=(bwrap
     --ro-bind "$WORK/etc/group" /etc/group
     --bind "$H" "$HOME"        # before the venv/interpreter binds, which may live under $HOME
     --ro-bind "$VENV" "$VENV"
-    --ro-bind "$SCRIPT_DIR/audit" /opt/pr-sandbox
+    --ro-bind "$PKG_DIR/audit" /opt/diffcage
     --bind "$WORK/src" /work
     --bind "$WORK/audit" /audit
     --chdir /work
@@ -210,17 +222,17 @@ for p in $(printf '%s\n' "$BASE_PREFIX" "$BASE_PREFIX_REAL" "$PY_LINK_PREFIX" | 
     case "$p" in /usr|/usr/*|.) ;; *) BWRAP+=(--ro-bind "$(realpath "$p")" "$p") ;; esac
 done
 
-# Canary environment variables: code that harvests os.environ finds these, and its
-# attempt to send them anywhere shows up as a network finding.
+# env -i comes first, so neither strace, bwrap nor the sandbox ever sees your real environment.
+# The fake credentials go into the environment too: code that harvests os.environ finds them,
+# and its attempt to send them anywhere shows up as a network or exec finding.
 ENV=(env -i
     PATH="$VENV/bin:/usr/bin:/bin"
     HOME="$HOME" USER="$(id -un)" LOGNAME="$(id -un)" LANG=C.UTF-8 TERM=dumb
-    PYTHONPATH=/opt/pr-sandbox:/work
+    PYTHONPATH="$PYPATH"
     PYTHONDONTWRITEBYTECODE=1
-    PR_SANDBOX_AUDIT_LOG=/audit/events.jsonl
-    PR_SANDBOX_SRC_ROOT=/work
-    AWS_ACCESS_KEY_ID="AKIA${TOKEN:0:16}" AWS_SECRET_ACCESS_KEY="$CANARY"
-    GITHUB_TOKEN="ghp_$TOKEN" PYPI_API_TOKEN="pypi-$CANARY" ANTHROPIC_API_KEY="sk-ant-$CANARY"
+    DIFFCAGE_AUDIT_LOG=/audit/events.jsonl
+    DIFFCAGE_SRC_ROOT=/work
+    "${CANARY_ENV[@]}"
 )
 
 TRACE=()
@@ -230,12 +242,12 @@ if [[ $USE_STRACE == 1 ]]; then
         -o "$REPORT/strace.log")
 fi
 
-echo "==> running: pytest ${PYTEST_ARGS[*]}  (sandboxed${TRACE:+, traced})"
+echo "==> running: pytest ${PYTEST_OPTS[*]} ${PYTEST_ARGS[*]}  (sandboxed${TRACE:+, traced})"
 # The test output is attacker-controlled: strip control characters (ANSI escapes, \r)
 # before it reaches the terminal. The raw output is kept in the report dir.
 set +e
 "${ENV[@]}" "${TRACE[@]}" "${BWRAP[@]}" \
-    "$VENV/bin/python" -m pytest -p no:cacheprovider --color=no --benchmark-disable "${PYTEST_ARGS[@]}" \
+    "$VENV/bin/python" -m pytest -p no:cacheprovider --color=no "${PYTEST_OPTS[@]}" "${PYTEST_ARGS[@]}" \
     </dev/null 2>&1 | tee "$REPORT/pytest-output.raw" | LC_ALL=C tr -d '\000-\010\013-\037\177'
 PYTEST_RC=${PIPESTATUS[0]}
 set -e
@@ -243,15 +255,19 @@ set -e
 # ---------------------------------------------------------------------------
 # 5. Analysis (trusted code reading untrusted logs).
 # ---------------------------------------------------------------------------
-python3 -I "$SCRIPT_DIR/analyze.py" snapshot "$H" "$REPORT/home-after.json"
+"$PY" -I -m diffcage.analyze snapshot "$H" "$REPORT/home-after.json"
+printf '%s\n' "${DIFFCAGE_ALLOW:-[]}" >"$REPORT/allow.json"
+if [[ -n $TRIAGE && -f $TRIAGE ]]; then cp "$TRIAGE" "$REPORT/triage.json"; fi
 echo
 echo "==> pytest exit status: $PYTEST_RC"
 set +e
-python3 -I "$SCRIPT_DIR/analyze.py" report \
+"$PY" -I -m diffcage.analyze report \
     ${TRACE:+--strace "$REPORT/strace.log"} \
     --audit "$WORK/audit/events.jsonl" \
     --home "$HOME" --src-root /work \
     --allow-root "$VENV" --allow-root "$BASE_PREFIX" --allow-root "$BASE_PREFIX_REAL" --allow-root "$PY_LINK_PREFIX" \
+    --allow-file "$REPORT/allow.json" --canaries "$WORK/canaries.json" \
+    ${TRIAGE:+--triage "$REPORT/triage.json"} \
     --home-before "$REPORT/home-before.json" --home-after "$REPORT/home-after.json" \
     --markdown "$REPORT/report.md" --json "$REPORT/findings.json" --fail-on "$FAIL_ON"
 ANALYZE_RC=$?
