@@ -1,16 +1,22 @@
 name: PR risk labels
 
-# Labels PRs that touch build config, the test harness, CI, agent config, pickles or the
-# sandbox tooling (see .github/labeler.yml).
+# Template: copy to .github/workflows/ in your project and set the branches. Generate
+# .github/labeler.yml with `diffcage labeler > .github/labeler.yml`.
+#
+# Labels PRs that touch build config, the test harness, CI, agent config, pickles and other
+# files that can run code or steer a reviewer (see labeler.yml).
 #
 # pull_request_target runs this file and labeler.yml as they are on the BASE branch, with a
 # token that can write labels, so a PR can't edit its way out of being labelled. That is
 # only safe because nothing here checks out or runs the PR's code. NEVER add a checkout of
-# the PR head, or any step that builds/tests it, to this workflow.
+# the PR head, or any step that builds or tests it, to this workflow.
+#
+# Public repos block pull_request_target by default since December 2026. Allow it for this
+# workflow file only: Settings -> Actions -> General -> Policies.
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
-    branches: [master, dev]
+    branches: [main]
 
 permissions:
   contents: read
