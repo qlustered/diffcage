@@ -1,1 +1,162 @@
 # diffcage
+
+Vet and run untrusted pull requests in a monitored sandbox. **Trust the diff, not the author.**
+
+Running a PR's tests runs the PR's code: its `conftest.py`, every module the tests import, and
+whatever those do at import time. That code runs as you, next to your SSH keys, PyPI token,
+cloud credentials and shell config. It doesn't matter whether the author is a first-time
+contributor, a long-time one whose account was taken over, or a colleague whose laptop or coding
+agent was compromised. diffcage looks at what the PR changes and what its code does, not at who
+sent it.
+
+> Status: alpha. Linux only. Python projects that use uv and pytest.
+
+## What it does
+
+```
+diffcage check 612
+```
+
+1. **Fetches the PR without checking it out.** The commits go into `refs/diffcage/612`, so none
+   of the PR's files (`.envrc`, `.claude/settings.json`, git hooks, `CLAUDE.md`) are ever loaded
+   by your tools.
+2. **Triage.** Shows what changed, what will *not* be run, and the full diff of risky files:
+   build config, `conftest.py`, `.pth`/`.start` files, pickles, CI, agent and linter config.
+   Invisible and bidirectional Unicode, text pushed off-screen, and HTML comments in the PR
+   description are flagged, not just stripped.
+3. **Runs only what it should.** Just the paths you name (say `src/` and `tests/`) come from the
+   PR. Dependencies come from *your* `uv.lock` (hash-checked), and the pytest config from *your*
+   `pyproject.toml`. The PR's build backend and dependency changes never run.
+4. **Sandbox.** bubblewrap with no network at all, its own PID/IPC/UTS namespaces, no
+   controlling terminal, read-only `/usr` and venv, and a throwaway `$HOME`.
+5. **Monitoring.** strace from outside the sandbox; fake credentials in realistic formats in
+   `$HOME` and the environment, recognised by value wherever they turn up; a Python audit hook
+   that names the PR file and line behind each event; and a before/after hash of `$HOME`.
+6. **Report.** Findings ranked CRITICAL to LOW in `report.md` and `findings.json`. Exit status 2
+   means suspicious behaviour.
+
+Then, if you want a second opinion, `diffcage review 612` starts Claude Code on the PR and the
+report in a session that can read but not run, write or fetch anything.
+
+For a PR that has gone stale, `diffcage merge 618` merges your branch into it in memory, has a
+locked-down Claude agent propose conflict resolutions (file tools only, confined to copies of
+the conflicted files), shows you each one to accept, and then checks the merge the same way.
+`diffcage push 618` pushes the result to the contributor's branch after asking.
+
+## Quick start
+
+Requirements: Linux, `git`, [`gh`](https://cli.github.com/) (logged in), [`uv`](https://docs.astral.sh/uv/),
+`bwrap` and `strace` (`sudo apt install bubblewrap strace`). On Ubuntu 24.04 and later,
+unprivileged user namespaces may need allowing for bwrap:
+`sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
+
+```bash
+uv tool install git+https://github.com/qlustered/diffcage   # pin a commit or tag
+
+cd ~/src/yourproject          # your own trusted checkout, never a PR checkout
+diffcage config               # check the settings it inferred
+diffcage check 612            # triage, confirm, then run the PR's tests in the sandbox
+diffcage check 612 -- tests/test_x.py -x      # pytest arguments go after --
+diffcage review 612           # optional: read-only Claude review of the PR and the report
+diffcage clean                # delete fetched refs and work dirs (asks first)
+```
+
+Stale PRs:
+
+```bash
+diffcage merge 618            # merge your base branch into the PR, resolve, review, check
+diffcage review 618           # the review then covers the conflict resolution too
+diffcage push 618             # push the merge to the PR's branch (asks first)
+```
+
+Run `diffcage <command> --help` for the options.
+
+### Exit status
+
+| | |
+|---|---|
+| 0 | the tests passed and nothing at or above `--fail-on` (default: high) was found |
+| 1 | the tests failed, or something went wrong |
+| 2 | **suspicious behaviour**: read `report.md` before you trust this PR |
+
+`--monitor-only` makes the exit status reflect only the findings, for CI.
+
+## Configuration
+
+diffcage infers what it can (the GitHub repo from your remote, the base branch from the
+remote's HEAD, the run paths from `src/` or your package dir plus `tests/`). Set the rest in
+your `pyproject.toml`:
+
+```toml
+[tool.diffcage]
+repo = "owner/project"               # default: from the origin remote
+base = "dev"                         # the branch PRs target
+run_paths = ["mypkg", "tests", "conftest.py"]   # taken from the PR and run
+pytest_args = ["--benchmark-disable"]           # always passed to pytest
+extras = ["test"]                    # extras to install from uv.lock (default: all)
+groups = ["dev"]                     # dependency groups (default: uv's default groups)
+python = "3.14"                      # sandbox Python (default: uv's choice)
+extra_risky = ["scripts/**"]         # more paths whose diff you want to read yourself
+
+[[tool.diffcage.allow]]              # known-benign behaviour of your own test suite
+exec = ["git", "rev-parse", "--git-dir"]
+reason = "pytest-benchmark records the commit it ran on"
+
+[[tool.diffcage.allow]]
+read = "/proc/meminfo"
+reason = "numpy sizes its allocator"
+```
+
+The settings are read only from your checkout (or a file you pass with `--config`), never
+from the PR. Each `allow` entry needs a reason, and it can only quieten unexpected programs,
+reads and writes: credential access, persistence and network findings can't be allowed away.
+
+Start by running your own test suite through the sandbox, so you know your baseline:
+
+```bash
+diffcage run .                # your checkout's own code: expect no MEDIUM or higher findings
+```
+
+## CI
+
+`src/diffcage/ci/` has two workflow templates for your project:
+
+- `pr-sandbox-monitor.yml` runs the PR's code in the same sandbox on every PR, with diffcage
+  installed from a pinned commit and the settings and lockfile taken from the base commit.
+- `pr-risk-label.yml` labels PRs that touch risky paths, from a `labeler.yml` you generate with
+  `diffcage labeler`. It runs on `pull_request_target`, so a PR can't change its own labels.
+
+Both are explained in [docs/how-it-works.md](docs/how-it-works.md#ci), including their caveats.
+
+## What diffcage is not
+
+- **A sandbox is not a verdict.** Only code that runs is observed. A payload that waits for a
+  date, checks for CI or a sandbox, or sits on a branch the tests don't reach stays quiet. The
+  sandbox mirrors a developer machine to make that harder, and flags common checks such as
+  reading `TracerPid`, but reading the diff still matters, which is why triage comes first.
+- **bwrap shares the host kernel.** It stops credential theft, exfiltration and persistence. It
+  does not stop a kernel exploit. For that, run diffcage inside a throwaway VM.
+- **Tests that need the network fail.** There is no network at all inside the sandbox.
+- **Only Linux.** On macOS, run it in a Linux VM (Lima, OrbStack) or rely on the CI monitor.
+- **An AI review is not a gate.** `diffcage review` keeps the agent away from running code,
+  the network and edits, but text in a PR can still try to mislead it. The triage, the risky
+  diffs and the sandbox report are the gate.
+
+## Use it alongside
+
+- **GitHub settings:** require approval to run workflows for *all* outside contributors
+  (Settings → Actions → General). The "first-time contributors" option exempts anyone with a
+  past merged PR, so a hijacked past contributor skips it.
+- **CI egress monitoring:** [StepSecurity Harden-Runner](https://github.com/step-security/harden-runner).
+- **Workflow linting:** [zizmor](https://github.com/zizmorcore/zizmor) or CodeQL's `actions`
+  queries, for any PR that touches `.github/`.
+- **Dependency changes:** a supply-chain scanner such as Socket.
+
+## More
+
+- [How it works](docs/how-it-works.md): each step in detail, the severity policy, the merge
+  flow, CI, prompt injection and limits.
+- [Security policy](SECURITY.md): how to report a sandbox escape or a detection bypass.
+- [Changelog](CHANGELOG.md).
+
+MIT licensed.
