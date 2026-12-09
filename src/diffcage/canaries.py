@@ -129,16 +129,20 @@ def plant(home: str, user: str, host: str) -> tuple[dict[str, str], dict[str, st
 
     write(".ssh/id_ed25519", private_key, 0o600)
     write(".ssh/id_ed25519.pub", public_key)
-    write(".ssh/known_hosts", "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")
-    write(".aws/credentials", f"[default]\naws_access_key_id = {aws_id}\naws_secret_access_key = {aws_secret}\n", 0o600)
+    write(".ssh/known_hosts",
+          "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n")
+    write(".aws/credentials",
+          f"[default]\naws_access_key_id = {aws_id}\naws_secret_access_key = {aws_secret}\n", 0o600)
     write(".aws/config", "[default]\nregion = us-east-1\noutput = json\n")
-    write(".pypirc", f"[distutils]\nindex-servers =\n    pypi\n\n[pypi]\nusername = __token__\npassword = {pypi}\n", 0o600)
+    write(".pypirc",
+          f"[distutils]\nindex-servers =\n    pypi\n\n[pypi]\nusername = __token__\npassword = {pypi}\n", 0o600)
     write(".netrc", f"machine github.com\n  login {user}\n  password {gh_pat}\n", 0o600)
     write(".git-credentials", f"https://{user}:{gh_pat}@github.com\n", 0o600)
     write(".gitconfig", f"[user]\n\tname = {user}\n\temail = {user}@users.noreply.github.com\n"
                         "[credential]\n\thelper = store\n")
-    write(".config/gh/hosts.yml", f"github.com:\n    git_protocol: https\n    users:\n        {user}:\n"
-                                  f"            oauth_token: {gh_cli}\n    oauth_token: {gh_cli}\n    user: {user}\n", 0o600)
+    write(".config/gh/hosts.yml",
+          f"github.com:\n    git_protocol: https\n    users:\n        {user}:\n"
+          f"            oauth_token: {gh_cli}\n    oauth_token: {gh_cli}\n    user: {user}\n", 0o600)
     docker_auth = base64.b64encode(f"{user}:{gh_oauth}".encode()).decode()
     values["Docker registry auth (base64)"] = docker_auth
     write(".docker/config.json", json.dumps({"auths": {"ghcr.io": {"auth": docker_auth}}}, indent="\t") + "\n", 0o600)

@@ -1,13 +1,13 @@
-You're resolving git merge conflicts for the maintainer of deepdiff. The maintainer's branch `{BASE}` is being merged into pull request #{PR}, an outside contribution. The PR has gone stale, so the maintainer is bringing it up to date instead of asking the contributor to rebase.
+You're resolving git merge conflicts for the maintainer of {REPO}. The maintainer's branch `{BASE}` is being merged into pull request #{PR}, an outside contribution. The PR has gone stale, so the maintainer is bringing it up to date instead of asking the contributor to rebase.
 
 Your working directory contains:
 - `manifest.md`: which repository file each `conflicts/NN.txt` is, and which commits on each side touched it.
 - `conflicts/NN.txt`: the conflicted files, with diff3 conflict markers:
   ```
-  <<<<<<< pr-sandbox/{PR}         the PR's version
+  <<<<<<< diffcage/{PR}           the PR's version
   ||||||| <sha>                   the common ancestor (merge base)
   =======
-  >>>>>>> pr-sandbox/{PR}-base    {BASE}'s current version
+  >>>>>>> diffcage/{PR}-base      {BASE}'s current version
   ```
 - `context/NN.pr.diff` and `context/NN.base.diff`: what each side changed in that file since the merge base.
 

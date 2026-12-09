@@ -32,7 +32,9 @@
 #   DIFFCAGE_SOURCE        what SRC_DIR was taken from, recorded in report/source.txt
 #                          (diffcage check sets it, e.g. "pr 618 <sha>" or "merge <sha> ...")
 #
-# Exit status: 2 if findings reached --fail-on, otherwise pytest's exit status (0 with --monitor-only).
+# Exit status: 2 if findings reached --fail-on; otherwise 1 if pytest failed (any non-zero
+# status: pytest's own 2, for collection errors, would read as "suspicious") or 0 if it passed.
+# With --monitor-only, 0 unless there are findings.
 #
 # The sandbox: no network (own empty network namespace), own PID/IPC/UTS namespaces, read-only
 # /usr and venv, a throwaway $HOME full of fake credentials, and only the copied sources writable.
@@ -69,7 +71,7 @@ while [[ $# -gt 0 ]]; do
         --monitor-only) MONITOR_ONLY=1; shift ;;
         --no-strace) USE_STRACE=0; shift ;;
         --triage) TRIAGE=$2; shift 2 ;;
-        -h|--help) sed -n '2,41p' "$0"; exit 0 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         --) die "SRC_DIR must come before --" ;;
         -*) die "unknown option $1" ;;
         *) break ;;
@@ -281,4 +283,4 @@ elif [[ $ANALYZE_RC != 0 ]]; then
     die "analyzer failed (exit $ANALYZE_RC)"
 fi
 [[ $MONITOR_ONLY == 1 ]] && exit 0
-exit "$PYTEST_RC"
+[[ $PYTEST_RC == 0 ]] || exit 1

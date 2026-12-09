@@ -1,4 +1,4 @@
-"""PreToolUse hook for PR-review sessions (loaded via review-settings.json by `make pr-review`).
+"""PreToolUse hook for PR-review sessions started by `diffcage review` (review-settings.json).
 
 Backstop for the permission settings: if the session is in auto or bypass mode, however it
 got there, block every tool call. Exit code 2 blocks the call and shows stderr to Claude.

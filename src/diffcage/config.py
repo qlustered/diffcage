@@ -68,7 +68,15 @@ class Config:
     @property
     def name(self) -> str:
         """Short project name, for work dir and cache names."""
-        return re.sub(r"[^A-Za-z0-9_.-]", "_", self.repo.rsplit("/", 1)[-1])
+        name = self.repo.rsplit("/", 1)[-1] if self.repo else os.path.basename(self.root)
+        return re.sub(r"[^A-Za-z0-9_.-]", "_", name) or "project"
+
+    def require_repo(self) -> str:
+        """The GitHub repo, for commands that work on a PR."""
+        if not self.repo:
+            raise ConfigError("can't tell the GitHub repo from the remote: set "
+                              "repo = \"owner/name\" in [tool.diffcage], or pass --remote")
+        return self.repo
 
     def uv_export_args(self) -> list[str]:
         args = ["--all-extras"] if self.extras is None else [f"--extra={e}" for e in self.extras]
@@ -80,7 +88,7 @@ class Config:
         lines = [
             f"settings:    {self.source}",
             f"checkout:    {self.root}",
-            f"repo:        {self.repo}",
+            f"repo:        {self.repo or '(unknown)'}",
             f"base:        {self.base}",
             f"run_paths:   {', '.join(self.run_paths)}",
             f"pytest_args: {' '.join(self.pytest_args) or '(none)'}",
@@ -212,14 +220,12 @@ def load(root: str | None = None, config_file: str | None = None, remote: str = 
         raise ConfigError(f"[tool.diffcage] has unknown key(s): {', '.join(sorted(unknown))}")
 
     notes = []
-    repo = table.get("repo") or _default_repo(root, remote)
-    if not repo:
-        raise ConfigError(f"can't tell the GitHub repo from remote {remote!r}: "
-                          "set repo = \"owner/name\" in [tool.diffcage]")
-    if not isinstance(repo, str) or not NAME_RE.match(repo):
+    repo = table.get("repo") or _default_repo(root, remote) or ""
+    if repo and (not isinstance(repo, str) or not NAME_RE.match(repo)):
         raise ConfigError(f"[tool.diffcage] repo must look like owner/name, not {repo!r}")
     if "repo" not in table:
-        notes.append(f"repo not set; using {repo} from remote {remote}")
+        notes.append(f"repo not set; using {repo} from remote {remote}" if repo else
+                     f"repo not set, and remote {remote!r} isn't on GitHub")
     base = table.get("base")
     if base is None:
         base = _default_base(root, remote)

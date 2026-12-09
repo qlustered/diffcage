@@ -1,9 +1,11 @@
-"""PreToolUse hook for the conflict-resolving agent started by merge-pr.py.
+"""PreToolUse hook for the conflict-resolving agent started by `diffcage merge`.
 
-Usage (set by merge-pr.py in the agent's --settings): merge-guard.py FILES_DIR LOG_FILE
+Usage (set by diffcage merge in the agent's --settings, with this file's source inlined so an
+agent running as another user doesn't need to read diffcage's install dir):
+    python3 -I -c SOURCE FILES_DIR LOG_FILE
 
 The agent runs with --restricted and --tools Read,Edit,Write,Glob,Grep, so it has no shell and
-no network tools. This hook is the backstop, and it also lets merge-pr.py check that the
+no network tools. This hook is the backstop, and it also lets diffcage check that the
 agent's settings were applied (an entry in LOG_FILE for every tool call):
 - only Read, Glob and Grep inside FILES_DIR are allowed
 - only Edit and Write of FILES_DIR/conflicts/* and FILES_DIR/notes.md are allowed

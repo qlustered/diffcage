@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/scripts/pr_sandbox/review-guard.py\""
+            "command": "set by diffcage review: hooks/review_guard.py"
           }
         ]
       }

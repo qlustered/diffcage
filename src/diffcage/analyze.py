@@ -23,6 +23,8 @@ import re
 import sys
 from collections import defaultdict
 
+from diffcage.canaries import variants as canary_variants
+
 CRITICAL, HIGH, MEDIUM, LOW = "CRITICAL", "HIGH", "MEDIUM", "LOW"
 SEVERITIES = [CRITICAL, HIGH, MEDIUM, LOW]
 RANK = {s: i for i, s in enumerate(SEVERITIES)}
@@ -150,7 +152,7 @@ def benign_exec(argv, patterns=KNOWN_BENIGN_EXEC):
     for pattern in patterns:
         pattern = [os.path.basename(pattern[0])] + list(pattern[1:])
         if len(pattern) == len(argv) and all(
-                p == a or (p == "{python}" and looks_like_python(a)) for p, a in zip(pattern, argv)):
+                p == a or (p == "{python}" and looks_like_python(a)) for p, a in zip(pattern, argv, strict=True)):
             return True
     return False
 
@@ -178,7 +180,7 @@ class Analyzer:
         # Fake credential values (and their encodings) -> which credential they are.
         self.canaries = {}
         for name, value in (canaries or {}).items():
-            for form in canary_variants(value):
+            for form in canary_variants(str(value)):
                 self.canaries.setdefault(form, name)
         self.findings = {}  # key -> finding
         self.executed = defaultdict(int)
@@ -585,24 +587,6 @@ class Analyzer:
 
     def json_report(self):
         return [dict(f, sources=sorted(f["sources"])) for f in self.sorted_findings()]
-
-
-def canary_variants(value):
-    """Forms a stolen value is likely to be sent in. Kept in step with diffcage.canaries.variants,
-    which this file doesn't import so that it runs standalone too."""
-    import base64
-    from urllib.parse import quote
-
-    raw = str(value).encode()
-    out = {str(value), raw.hex(), quote(str(value), safe="")}
-    for pad in range(3):
-        for enc in (base64.b64encode, base64.urlsafe_b64encode):
-            encoded = enc(b"\0" * pad + raw).decode().rstrip("=")
-            start = 4 if pad else 0
-            core = encoded[start:len(encoded) - 4]
-            if len(core) >= 16:
-                out.add(core)
-    return sorted(v for v in out if len(v) >= 16)
 
 
 def load_json(path, default):

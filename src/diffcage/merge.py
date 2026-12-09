@@ -1,20 +1,16 @@
-#!/usr/bin/env python3
-"""Bring a stale PR up to date with its base branch and test the result in the sandbox.
-
-  merge-pr.py merge [options] PR [-- PYTEST_ARGS...]     (make pr-merge PR=<N>)
-  merge-pr.py push  [--remote NAME] PR                   (make pr-push  PR=<N>)
+"""`diffcage merge` and `diffcage push`: bring a stale PR up to date with its base branch.
 
 merge:
-  1. Fetches the PR and BASE into refs/pr-sandbox/ (no checkout, like sandbox-pr.sh).
+  1. Fetches the PR and BASE into refs/diffcage/ (no checkout, like `diffcage check`).
   2. Merges BASE into the PR in memory (git merge-tree). Nothing is checked out, so none of
      the PR's files (.envrc, .claude/, CLAUDE.md...) ever land in a working tree.
   3. If there are conflicts, copies just the conflicted files (renamed to conflicts/NN.txt) to
      a scratch dir and has a locked-down Claude agent resolve them: --restricted, only the
      Read/Edit/Write/Glob/Grep tools, no MCP servers, and a guard hook that confines it to
-     that dir. The script checks that the lockdown was in effect before using the result.
+     that dir. The lockdown is checked before the result is used.
   4. Shows you each conflict and its resolution. Nothing is committed until you accept.
-  5. Commits the merge (PR head as first parent, BASE as second) to refs/pr-sandbox/<N>-merge.
-  6. Runs sandbox-pr.sh --ref on the merge: risky-file triage, then the tests in the sandbox,
+  5. Commits the merge (PR head as first parent, BASE as second) to refs/diffcage/<N>-merge.
+  6. Runs `diffcage check` on the merge: risky-file triage, then the tests in the sandbox,
      with the current lockfile.
 
 push: pushes that merge commit to the contributor's branch (a fast-forward, after asking you),
@@ -22,7 +18,9 @@ push: pushes that merge commit to the contributor's branch (a fast-forward, afte
 
 Run it from your own trusted checkout, never from inside a PR checkout.
 """
-import argparse
+
+from __future__ import annotations
+
 import grp
 import json
 import os
@@ -37,10 +35,14 @@ import threading
 import time
 from typing import NoReturn
 
-SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
-REPO = subprocess.run(["git", "-C", SCRIPT_DIR, "rev-parse", "--show-toplevel"],
-                      capture_output=True, text=True, check=True).stdout.strip()
-GIT = ["git", "-C", REPO, "-c", "core.quotePath=true", "--literal-pathspecs"]
+from diffcage import agent, sandbox
+from diffcage.config import Config
+from diffcage.triage import make_visible as clean
+
+PKG_DIR = os.path.dirname(os.path.abspath(__file__))
+# Set by configure(): the trusted checkout and its settings.
+CFG: Config
+GIT: list[str] = []
 AGENT_TOOLS = ["Read", "Edit", "Write", "Glob", "Grep"]
 SUPPORTED_CONFLICTS = {"CONFLICT (contents)", "CONFLICT (add/add)"}
 TOTAL_STEPS = 6
@@ -49,21 +51,17 @@ AGENT_TIMEOUT = 20 * 60
 TTY = sys.stdout.isatty()
 
 
+def configure(cfg: Config) -> None:
+    global CFG, GIT
+    CFG = cfg
+    GIT = ["git", "-C", cfg.root, "-c", "core.quotePath=true", "--literal-pathspecs"]
+
+
 def style(code, text):
     return f"\033[{code}m{text}\033[0m" if TTY else text
 
 
 BOLD, RED, GREEN, YELLOW, CYAN, DIM = (lambda t, c=c: style(c, t) for c in ("1", "31", "32", "33", "36", "2"))
-
-# Strip control characters (ANSI escapes, \r...) and make invisible/bidi Unicode visible in
-# attacker-controlled text before printing it.
-_CTRL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_INVISIBLE = re.compile("[​-‏‪-‮⁠-⁩﻿]")
-
-
-def clean(text):
-    return _INVISIBLE.sub(lambda m: f"<U+{ord(m.group()):04X}>", _CTRL.sub("?", text))
-
 
 def say(msg=""):
     print(msg, flush=True)
@@ -81,7 +79,7 @@ def warn(msg):
 
 
 def die(msg, code=1) -> NoReturn:
-    say(RED(f"merge-pr: {msg}"))
+    say(RED(f"diffcage: {msg}"))
     sys.exit(code)
 
 
@@ -129,7 +127,8 @@ def short(sha):
 
 def gh_pr(pr, fields):
     try:
-        out = subprocess.run(["gh", "pr", "view", str(pr), "--json", ",".join(fields)], cwd=REPO,
+        out = subprocess.run(["gh", "pr", "view", str(pr), "--repo", CFG.require_repo(),
+                              "--json", ",".join(fields)], cwd=CFG.root,
                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -137,8 +136,9 @@ def gh_pr(pr, fields):
 
 
 def share_group():
-    """The group the agent shares the scratch dir through (see run-sandboxed.sh), or None."""
-    name = os.environ.get("PR_SANDBOX_SHARE_GROUP", "ai-dev")
+    """The group the agent shares the scratch dir through (DIFFCAGE_SHARE_GROUP, see
+    run-sandboxed.sh), or None."""
+    name = os.environ.get("DIFFCAGE_SHARE_GROUP", "")
     if not name:
         return None
     try:
@@ -365,8 +365,7 @@ def describe_tool(call, files_dir):
 def run_agent(work, files_dir, pr, base, claude_cmd):
     guard_log = os.path.join(work, "guard", "guard.log")
     open(guard_log, "a").close()
-    hook = " ".join(shlex.quote(x) for x in
-                    ["python3", "-I", os.path.join(SCRIPT_DIR, "merge-guard.py"), files_dir, guard_log])
+    hook = agent.guard_command("merge_guard", files_dir, guard_log)
     settings = {
         "permissions": {
             "defaultMode": "dontAsk",
@@ -377,18 +376,14 @@ def run_agent(work, files_dir, pr, base, claude_cmd):
         },
         "hooks": {"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": hook}]}]},
     }
-    with open(os.path.join(SCRIPT_DIR, "merge-prompt.md")) as f:
-        prompt = f.read().replace("{PR}", str(pr)).replace("{BASE}", base)
+    with open(os.path.join(PKG_DIR, "prompts", "merge.md"), encoding="utf-8") as f:
+        prompt = (f.read().replace("{PR}", str(pr)).replace("{BASE}", base)
+                  .replace("{REPO}", CFG.repo))
     args = ["-p", "--restricted", "--tools", ",".join(AGENT_TOOLS), "--strict-mcp-config",
             "--disable-slash-commands", "--no-session-persistence", "--permission-mode", "dontAsk",
             "--settings", json.dumps(settings), "--output-format", "stream-json", "--verbose",
             "--", prompt]
-    # Like `make pr-review`: run `claude` from an interactive zsh so a zshrc wrapper (e.g. one
-    # that switches to another user) is used.
-    if shutil.which("zsh"):
-        cmd = ["zsh", "-ic", claude_cmd + ' "$@"', "_"] + args
-    else:
-        cmd = shlex.split(claude_cmd) + args
+    cmd = agent.claude_argv(claude_cmd, args)
     log = open(os.path.join(work, "agent.jsonl"), "w")
     proc = subprocess.Popen(cmd, cwd=files_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             text=True)
@@ -407,7 +402,7 @@ def run_agent(work, files_dir, pr, base, claude_cmd):
     def abort(msg):
         timer.cancel()
         stop_agent(proc)
-        die(f"{msg}\n    Not using anything the agent wrote. Resolve by hand with AGENT=0.")
+        die(f"{msg}\n    Not using anything the agent wrote. Resolve by hand with --no-agent.")
 
     assert proc.stdout is not None
     for line in proc.stdout:
@@ -437,12 +432,12 @@ def run_agent(work, files_dir, pr, base, claude_cmd):
     log.close()
     if timed_out.is_set():
         die(f"the agent took longer than {AGENT_TIMEOUT // 60} minutes and was stopped. "
-            "Resolve by hand with AGENT=0.")
+            "Resolve by hand with --no-agent.")
     with open(guard_log) as f:
         guarded = sum(1 for _ in f)
     if tool_calls and guarded < tool_calls:
         die(f"the guard hook saw {guarded} of the agent's {tool_calls} tool calls, so its settings "
-            "were not fully applied. Not using its output. Resolve by hand with AGENT=0.")
+            "were not fully applied. Not using its output. Resolve by hand with --no-agent.")
     if result is None or proc.returncode != 0:
         warn(f"the agent exited with status {proc.returncode} and no result; see {work}/agent.jsonl")
         return
@@ -484,7 +479,7 @@ def review_text(conflicts, files_dir, base):
             problems.append(f"{c['path']}: text OUTSIDE the conflict blocks was changed; "
                             "use [d] to see the whole diff")
             continue
-        for n, (block, span) in enumerate(zip(c["blocks"], spans), 1):
+        for n, (block, span) in enumerate(zip(c["blocks"], spans, strict=True), 1):
             lines.append(CYAN(f"    conflict {n}/{len(c['blocks'])} at line {block['line']}"))
             lines.append("      PR:")
             lines += indent_block(block["pr"], RED, "|")
@@ -548,18 +543,9 @@ def edit(conflicts):
 # merge
 # ---------------------------------------------------------------------------------------------
 def run_sandbox(a, ref):
-    cmd = [os.path.join(SCRIPT_DIR, "sandbox-pr.sh"), "--remote", a.remote, "--base", a.base]
-    if ref:
-        cmd += ["--ref", ref]
-    for opt in ("python", "out", "fail_on"):
-        if getattr(a, opt):
-            cmd += [f"--{opt.replace('_', '-')}", getattr(a, opt)]
-    if a.no_strace:
-        cmd.append("--no-strace")
-    cmd.append(str(a.pr))
-    if a.pytest_args:
-        cmd += ["--"] + a.pytest_args
-    return subprocess.run(cmd).returncode
+    opts = sandbox.RunOptions(python=a.python, out=a.out or sandbox.work_dir(a.tmp, CFG, a.pr),
+                              fail_on=a.fail_on, no_strace=a.no_strace, pytest_args=a.pytest_args)
+    return sandbox.check(CFG, a.pr, opts, remote=a.remote, base=a.base, ref=ref)
 
 
 def make_commit(tree, pr_sha, base_sha, pr, base, title, conflicted):
@@ -573,11 +559,11 @@ def make_commit(tree, pr_sha, base_sha, pr, base, title, conflicted):
 
 def cmd_merge(a):
     pr, base = a.pr, a.base
-    pr_ref, base_ref, merge_ref = (f"refs/pr-sandbox/{pr}", f"refs/pr-sandbox/{pr}-base",
-                                   f"refs/pr-sandbox/{pr}-merge")
+    pr_ref, base_ref, merge_ref = (f"refs/diffcage/{pr}", f"refs/diffcage/{pr}-base",
+                                   f"refs/diffcage/{pr}-merge")
 
     step(1, f"Fetching PR #{pr} and {a.remote}/{base}",
-         "Only git objects are fetched, into refs/pr-sandbox/. Nothing is checked out.")
+         "Only git objects are fetched, into refs/diffcage/. Nothing is checked out.")
     if not a.no_fetch:
         git("fetch", "--quiet", "--no-tags", a.remote,
             f"+refs/pull/{pr}/head:{pr_ref}", f"+refs/heads/{base}:{base_ref}")
@@ -591,7 +577,7 @@ def cmd_merge(a):
 
     if is_ancestor(base_sha, pr_sha):
         step(2, "Nothing to merge", f"The PR already contains {base}'s latest commit.")
-        say("    Testing the PR as it is, with `make pr-sandbox`'s flow.")
+        say(f"    Testing the PR as it is, like `diffcage check {pr}`.")
         sys.exit(0 if a.no_test else run_sandbox(a, None))
 
     merge_sha, existing = None, rev(merge_ref)
@@ -607,7 +593,7 @@ def cmd_merge(a):
     elif existing and parents(existing) == [pr_sha, base_sha] and not a.redo:
         step(2, "Reusing the merge you accepted earlier",
              f"{merge_ref} = {short(existing)} already merges {base} {short(base_sha)} into the "
-             f"PR head {short(pr_sha)}.", "To redo it: REDO=1 (make) or --redo.")
+             f"PR head {short(pr_sha)}.", "To redo it: --redo.")
         merge_sha = existing
         for n in (3, 4, 5):
             step(n, "(skipped)")
@@ -618,7 +604,7 @@ def cmd_merge(a):
         git("update-ref", merge_ref, merge_sha)
         say(GREEN(f"    {merge_ref} = {short(merge_sha)}"))
     if merge_sha != existing and not a.work_dir:  # clean merge or --use-commit: a dir for the diff
-        a.work_dir = os.path.join(a.tmp, f"deepdiff-pr-{pr}-merge-{time.strftime('%Y%m%d-%H%M%S')}")
+        a.work_dir = sandbox.work_dir(a.tmp, CFG, pr, "merge")
         os.makedirs(a.work_dir)
         gid = share_group()
         chmod(a.work_dir, 0o2750 if gid is not None else 0o700, gid)
@@ -632,7 +618,8 @@ def cmd_merge(a):
         status = None
     else:
         step(6, "Running the merged code's tests in the sandbox",
-             "sandbox-pr.sh shows the PR's risky files and asks before running anything.",
+             "As in `diffcage check`, you see the PR's risky files first, and it asks before",
+             "running anything.",
              "Dependencies come from your current uv.lock.")
         status = run_sandbox(a, merge_ref)
 
@@ -642,15 +629,15 @@ def cmd_merge(a):
         meaning = " (suspicious behaviour found!)" if status == 2 else " (tests failed)" if status else ""
         say(f"    sandbox exit status: {status}{meaning}")
     say("    Next:")
-    say(f"      make pr-review PR={pr}    # AI review of the PR, the sandbox report and the conflict resolution")
-    say(f"      make pr-push   PR={pr}    # push the merge to the PR's branch (asks first)")
+    say(f"      diffcage review {pr}    # AI review of the PR, the sandbox report and the conflict resolution")
+    say(f"      diffcage push {pr}      # push the merge to the PR's branch (asks first)")
     sys.exit(status or 0)
 
 
 def merge_and_resolve(a, pr, base, pr_sha, base_sha, title):
     step(2, f"Merging {base} into PR #{pr} (in memory)",
          "git merge-tree computes the merge without touching any working tree.")
-    tree, entries, kinds = trial_merge(f"pr-sandbox/{pr}", f"pr-sandbox/{pr}-base")
+    tree, entries, kinds = trial_merge(f"diffcage/{pr}", f"diffcage/{pr}-base")
     if not kinds:
         say(GREEN("    Merged cleanly, no conflicts."))
         for n in (3, 4):
@@ -667,10 +654,9 @@ def merge_and_resolve(a, pr, base, pr_sha, base_sha, title):
             unsupported[p] = reason
         say(f"      {'!' if reason else '-'} {clean(p)}" + (f"  ({reason})" if reason else ""))
     if unsupported:
-        manual_instructions(pr, base, unsupported)
+        manual_instructions(a, pr, unsupported)
 
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    work = a.work_dir = os.path.join(a.tmp, f"deepdiff-pr-{pr}-merge-{ts}")
+    work = a.work_dir = sandbox.work_dir(a.tmp, CFG, pr, "merge")
     files_dir = os.path.join(work, "files")
     gid = share_group()
     for d, mode in ((work, 0o2750), (files_dir, 0o2770), (os.path.join(files_dir, "conflicts"), 0o2770),
@@ -729,7 +715,7 @@ def merge_and_resolve(a, pr, base, pr_sha, base_sha, title):
     if not to_resolve:
         step(3, "(skipped: nothing left to resolve)")
     elif a.no_agent:
-        step(3, "Resolving by hand (AGENT=0)", "Your editor opens on the conflicted files.")
+        step(3, "Resolving by hand (--no-agent)", "Your editor opens on the conflicted files.")
         edit(conflicts)
     else:
         step(3, "Resolving the conflicts with a locked-down Claude agent",
@@ -784,15 +770,17 @@ def merge_and_resolve(a, pr, base, pr_sha, base_sha, title):
     return make_commit(resolved_tree, pr_sha, base_sha, pr, base, title, paths)
 
 
-def manual_instructions(pr, base, unsupported):
+def manual_instructions(a, pr, unsupported):
+    tree = shlex.quote(os.path.join(a.tmp, f"diffcage-{CFG.name}-pr-{pr}-worktree"))
     say()
     say(RED("    These conflicts can't be resolved automatically: ") + ", ".join(clean(p) for p in unsupported))
-    say("    Resolve the merge by hand in a throwaway worktree (don't start an agent in it):")
-    say(f"      git worktree add --detach /tmp/pr{pr}-merge refs/pr-sandbox/{pr}")
-    say(f"      cd /tmp/pr{pr}-merge && git merge --no-ff refs/pr-sandbox/{pr}-base")
+    say("    Resolve the merge by hand in a throwaway worktree. It holds the PR's files, so don't")
+    say("    start an agent in it, and don't let direnv load its .envrc:")
+    say(f"      git worktree add --detach {tree} refs/diffcage/{pr}")
+    say(f"      cd {tree} && git merge --no-ff refs/diffcage/{pr}-base")
     say("      # resolve, git add ..., git commit")
-    say(f"    Then test and keep it with:  make pr-merge PR={pr} COMMIT=<that commit>")
-    say(f"    And clean up:                git worktree remove /tmp/pr{pr}-merge")
+    say(f"    Then test and keep it with:  diffcage merge {pr} --use-commit <that commit>")
+    say(f"    And clean up:                git worktree remove {tree}")
     sys.exit(1)
 
 
@@ -801,12 +789,12 @@ def manual_instructions(pr, base, unsupported):
 # ---------------------------------------------------------------------------------------------
 def cmd_push(a):
     pr = a.pr
-    merge_ref = f"refs/pr-sandbox/{pr}-merge"
-    merge_sha = rev(merge_ref) or die(f"no {merge_ref}. Run: make pr-merge PR={pr}")
-    git("fetch", "--quiet", "--no-tags", a.remote, f"+refs/pull/{pr}/head:refs/pr-sandbox/{pr}")
-    head = rev(f"refs/pr-sandbox/{pr}")
+    merge_ref = f"refs/diffcage/{pr}-merge"
+    merge_sha = rev(merge_ref) or die(f"no {merge_ref}. Run: diffcage merge {pr}")
+    git("fetch", "--quiet", "--no-tags", a.remote, f"+refs/pull/{pr}/head:refs/diffcage/{pr}")
+    head = rev(f"refs/diffcage/{pr}")
     if parents(merge_sha)[0] != head:
-        die(f"PR #{pr} has new commits since the merge was made. Run again: make pr-merge PR={pr}")
+        die(f"PR #{pr} has new commits since the merge was made. Run again: diffcage merge {pr}")
     info = gh_pr(pr, ["state", "title", "author", "headRefName", "headRepository",
                       "headRepositoryOwner", "isCrossRepository", "maintainerCanModify", "baseRefName"])
     if not info:
@@ -828,7 +816,8 @@ def cmd_push(a):
         if ask("    Push now?", ["n", "y"]) != "y":
             say("    Not pushed.")
             return
-        subprocess.run(["git", "-C", REPO, "push", url, f"{merge_sha}:refs/heads/{branch}"], check=True)
+        subprocess.run(["git", "-C", CFG.root, "push", url, f"{merge_sha}:refs/heads/{branch}"],
+                       check=True)
         say(GREEN(f"    Pushed. PR #{pr} now includes the merge."))
         return
     new_branch = f"pr-{pr}-merged"
@@ -838,39 +827,11 @@ def cmd_push(a):
     if ask("    Do that now?", ["n", "y"]) != "y":
         say("    Nothing pushed.")
         return
-    subprocess.run(["git", "-C", REPO, "push", a.remote, f"{merge_sha}:refs/heads/{new_branch}"], check=True)
+    subprocess.run(["git", "-C", CFG.root, "push", a.remote, f"{merge_sha}:refs/heads/{new_branch}"],
+                   check=True)
     author = (info.get("author") or {}).get("login", "")
     body = (f"Supersedes #{pr} by {author}, merged with `{info.get('baseRefName')}` because the original "
             "branch couldn't be updated. Their commits are kept as they are.")
-    subprocess.run(["gh", "pr", "create", "--base", info.get("baseRefName") or "dev", "--head", new_branch,
-                    "--title", info.get("title", f"PR #{pr}"), "--body", body], cwd=REPO, check=True)
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
-    m = sub.add_parser("merge", help="merge the base branch into the PR, resolve, review, test")
-    m.add_argument("--remote", default="origin")
-    m.add_argument("--base", default="dev", help="branch the PR targets (default: dev)")
-    m.add_argument("--tmp", default=os.environ.get("TMPDIR", "/tmp"), help="where the work dir goes")
-    m.add_argument("--claude-cmd", default=os.environ.get("CLAUDE_CMD", "claude"))
-    m.add_argument("--no-agent", action="store_true", help="resolve conflicts in your editor instead")
-    m.add_argument("--redo", action="store_true", help="redo the merge even if an accepted one exists")
-    m.add_argument("--use-commit", help="a merge commit you made by hand, to test and keep")
-    m.add_argument("--no-fetch", action="store_true", help="use the refs from an earlier fetch")
-    m.add_argument("--no-test", action="store_true", help="stop after committing the merge")
-    for opt in ("--python", "--out", "--fail-on"):
-        m.add_argument(opt, help="passed to sandbox-pr.sh")
-    m.add_argument("--no-strace", action="store_true", help="passed to sandbox-pr.sh")
-    m.add_argument("pr", type=int)
-    m.add_argument("pytest_args", nargs="*", help="after --: pytest arguments")
-    s = sub.add_parser("push", help="push the accepted merge to the PR's branch")
-    s.add_argument("--remote", default="origin")
-    s.add_argument("pr", type=int)
-    a = p.parse_args()
-    a.work_dir = None
-    cmd_merge(a) if a.cmd == "merge" else cmd_push(a)
-
-
-if __name__ == "__main__":
-    main()
+    subprocess.run(["gh", "pr", "create", "--repo", CFG.require_repo(),
+                    "--base", info.get("baseRefName") or CFG.base, "--head", new_branch,
+                    "--title", info.get("title", f"PR #{pr}"), "--body", body], cwd=CFG.root, check=True)

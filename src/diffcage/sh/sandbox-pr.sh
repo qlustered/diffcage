@@ -71,7 +71,7 @@ while [[ $# -gt 0 ]]; do
         --name) NAME=$2; RUN_OPTS+=("$1" "$2"); shift 2 ;;
         --python|--out|--fail-on|--uv-export-arg|--pytest-opt) RUN_OPTS+=("$1" "$2"); shift 2 ;;
         --no-strace|--monitor-only) RUN_OPTS+=("$1"); shift ;;
-        -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
+        -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
         -*) die "unknown option $1" ;;
         *) break ;;
     esac
@@ -124,8 +124,9 @@ EXCLUDES=()
 for p in "${RUN_PATHS[@]}"; do EXCLUDES+=(":(exclude,literal)$p" ":(exclude,glob)$p/**"); done
 echo
 echo "==> changed files that will NOT be run (only ${RUN_PATHS[*]} go into the sandbox):"
-"${G[@]}" diff --no-color --no-ext-diff --no-renames --name-only "$MB" "$PR_REF" \
-    -- . "${EXCLUDES[@]}" | sanitize | sed 's/^/  /'
+NOT_RUN=$("${G[@]}" diff --no-color --no-ext-diff --no-renames --name-only "$MB" "$PR_REF" \
+    -- . "${EXCLUDES[@]}" | sanitize)
+if [[ -n $NOT_RUN ]]; then sed 's/^/  /' <<<"$NOT_RUN"; else echo "  (none)"; fi
 
 TMP_FILES=()
 cleanup() { rm -rf "${TMP_FILES[@]}"; }
@@ -190,4 +191,4 @@ else
     export DIFFCAGE_SOURCE="merge $TEST_SHA of pr $PR $HEAD_SHA and $BASE ${PARENTS[2]}"
 fi
 echo
-"$SCRIPT_DIR/run-sandboxed.sh" --trusted-root "$DEPS" --triage "$TRIAGE" "${RUN_OPTS[@]}" "$SRC" "${PYTEST_PASSTHRU[@]}"
+bash "$SCRIPT_DIR/run-sandboxed.sh" --trusted-root "$DEPS" --triage "$TRIAGE" "${RUN_OPTS[@]}" "$SRC" "${PYTEST_PASSTHRU[@]}"
