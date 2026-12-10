@@ -46,12 +46,26 @@ diffcage = "diffcage.cli:main"
 
 [dependency-groups]
 dev = [
+    "bump-my-version~=1.8.1",
     "pytest>=8",
     "ruff>=0.8",
 ]
 
 [tool.hatch.version]
 path = "src/diffcage/__init__.py"
+
+# `bump-my-version bump patch|minor|major` (or `--new-version X.Y.Z`). The version lives only in
+# __init__.py; hatch reads it from there. Commit and tag yourself after checking the changelog.
+[tool.bumpversion]
+current_version = "0.1.0"
+commit = false
+tag = false
+tag_name = "{new_version}"
+
+[[tool.bumpversion.files]]
+filename = "src/diffcage/__init__.py"
+search = '__version__ = "{current_version}"'
+replace = '__version__ = "{new_version}"'
 
 [tool.hatch.build.targets.sdist]
 include = ["src/diffcage", "tests", "docs", "README.md", "LICENSE", "CHANGELOG.md"]
