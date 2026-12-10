@@ -6,6 +6,7 @@ Run it from your own trusted checkout of the project, never from inside a PR che
   diffcage merge 618              for a stale PR: merge the base branch into it first, then check
   diffcage review 612             start Claude on the PR and its sandbox report, read-only
   diffcage push 618               after merge: push the merge to the PR's branch (asks first)
+  diffcage branch 689             make a local branch at the checked commit, to fix it up yourself
   diffcage clean                  delete fetched PR refs and work dirs (asks first)
   diffcage run DIR                run DIR's code in the sandbox (CI, or a directory you have)
   diffcage config                 show the settings in use
@@ -120,6 +121,14 @@ def build_parser() -> Parser:
 
     c = command("push", "push the merge you accepted to the PR's branch (asks first)")
     c.add_argument("pr", type=_pr, metavar="PR", help="the PR number")
+
+    c = command("branch", "make a local branch at the commit diffcage checked, to work on the PR yourself")
+    c.add_argument("pr", type=_pr, metavar="PR", help="the PR number")
+    c.add_argument("--name", metavar="BRANCH", help="branch name (default: pr-N, or pr-N-merged with --merge)")
+    c.add_argument("--merge", action="store_true",
+                   help="start from the merge you accepted with `diffcage merge` instead of the PR's head")
+    c.add_argument("--yes", action="store_true",
+                   help="make the branch even if the report has findings at MEDIUM or above")
 
     c = command("review", "start Claude on a PR and its latest sandbox report, read-only")
     c.add_argument("pr", type=_pr, metavar="PR", help="the PR number")
@@ -281,6 +290,10 @@ def main(argv: list[str] | None = None) -> int:
             a.claude_cmd = a.claude_cmd or agent.default_claude_cmd()
             merge.cmd_merge(a)
             return 0
+        if a.cmd == "branch":
+            from diffcage import branch
+
+            return branch.make_branch(cfg, tmp, a.pr, a.name, a.merge, a.yes, remote=a.remote)
         if a.cmd == "review":
             from diffcage import agent, review
 

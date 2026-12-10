@@ -43,6 +43,9 @@ locked-down Claude agent propose conflict resolutions (file tools only, confined
 the conflicted files), shows you each one to accept, and then checks the merge the same way.
 `diffcage push 618` pushes the result to the contributor's branch after asking.
 
+To fix up a PR yourself, `diffcage branch 612` makes a local branch at exactly the commit that
+was checked (not whatever the fork holds now), and prints how to push your work to the PR.
+
 ## Quick start
 
 Requirements: Linux, `git`, [`gh`](https://cli.github.com/) (logged in), [`uv`](https://docs.astral.sh/uv/),
@@ -58,6 +61,7 @@ diffcage config               # check the settings it inferred
 diffcage check 612            # triage, confirm, then run the PR's tests in the sandbox
 diffcage check 612 -- tests/test_x.py -x      # pytest arguments go after --
 diffcage review 612           # optional: read-only Claude review of the PR and the report
+diffcage branch 612           # to fix it up yourself: a local branch at the checked commit
 diffcage clean                # delete fetched refs and work dirs (asks first)
 ```
 

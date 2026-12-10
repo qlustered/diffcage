@@ -7,6 +7,8 @@ First release as a standalone tool. The code started as DeepDiff's `scripts/pr_s
 
 - `diffcage` CLI: `check`, `run`, `merge`, `push`, `review`, `clean`, `config`, `labeler`.
   Replaces DeepDiff's `make pr-*` targets.
+- `diffcage branch`: a local branch at the commit that was checked, for fixing up a PR yourself.
+  Refuses without a finished sandbox report for that commit, and warns if the PR has moved.
 - Per-project settings in `[tool.diffcage]`, read only from your checkout or `--config`:
   repo, base, run paths, pytest args, extras and groups, Python, extra risky globs, and
   `allow` entries (each with a reason) for known-benign behaviour of your test suite.

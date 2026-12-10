@@ -153,6 +153,22 @@ Pushing a merge you made onto a contributor's branch may run CI on it without th
 approval gate for outside contributors, since you're the one pushing. Treat `push` like
 approving the workflow run.
 
+## Fixing up a PR yourself: `diffcage branch <N>`
+
+Once you've decided to take a PR and finish it yourself, `diffcage branch <N>` makes a local
+branch `pr-<N>` (`--name` to choose) at `refs/diffcage/<N>`, the commit the sandbox ran. With
+`--merge` it starts from `refs/diffcage/<N>-merge` instead (`pr-<N>-merged`).
+
+- It refuses unless a sandbox report exists for exactly that commit, and the run finished. If
+  the report has findings at MEDIUM or above, it stops with exit status 2 until you pass
+  `--yes`.
+- It asks GitHub for the PR's current head and warns if the PR has changed since the check. The
+  branch is still the checked commit, but a push on top of it would be rejected.
+- It doesn't switch to the branch. A checkout puts the PR's files in your working tree, where
+  direnv, your editor or pre-commit may act on them, so `git switch` is yours to run.
+- It prints the push command for the contributor's branch (a fast-forward, if they allowed edits
+  by maintainers), or else how to push it to your repo and open a new PR.
+
 ## `diffcage review <N>`
 
 Starts your `claude` command on the PR and its newest sandbox report. If your login shell is
