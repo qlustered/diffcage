@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (2026-12-09)
 
 First release as a standalone tool. The code started as DeepDiff's `scripts/pr_sandbox/`
 (history imported, so `git log --follow` and blame go back to it).

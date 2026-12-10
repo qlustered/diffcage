@@ -54,7 +54,7 @@ unprivileged user namespaces may need allowing for bwrap:
 `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
 
 ```bash
-uv tool install git+https://github.com/qlustered/diffcage   # pin a commit or tag
+uv tool install diffcage     # or git+https://github.com/qlustered/diffcage@<commit>
 
 cd ~/src/yourproject          # your own trusted checkout, never a PR checkout
 diffcage config               # check the settings it inferred
@@ -123,14 +123,14 @@ diffcage run .                # your checkout's own code: expect no MEDIUM or hi
 
 ## CI
 
-`src/diffcage/ci/` has two workflow templates for your project:
+[`src/diffcage/ci/`](https://github.com/qlustered/diffcage/tree/master/src/diffcage/ci) has two workflow templates for your project:
 
 - `pr-sandbox-monitor.yml` runs the PR's code in the same sandbox on every PR, with diffcage
   installed from a pinned commit and the settings and lockfile taken from the base commit.
 - `pr-risk-label.yml` labels PRs that touch risky paths, from a `labeler.yml` you generate with
   `diffcage labeler`. It runs on `pull_request_target`, so a PR can't change its own labels.
 
-Both are explained in [docs/how-it-works.md](docs/how-it-works.md#ci), including their caveats.
+Both are explained in [docs/how-it-works.md](https://github.com/qlustered/diffcage/blob/master/docs/how-it-works.md#ci), including their caveats.
 
 ## What diffcage is not
 
@@ -158,9 +158,9 @@ Both are explained in [docs/how-it-works.md](docs/how-it-works.md#ci), including
 
 ## More
 
-- [How it works](docs/how-it-works.md): each step in detail, the severity policy, the merge
+- [How it works](https://github.com/qlustered/diffcage/blob/master/docs/how-it-works.md): each step in detail, the severity policy, the merge
   flow, CI, prompt injection and limits.
-- [Security policy](SECURITY.md): how to report a sandbox escape or a detection bypass.
-- [Changelog](CHANGELOG.md).
+- [Security policy](https://github.com/qlustered/diffcage/blob/master/SECURITY.md): how to report a sandbox escape or a detection bypass.
+- [Changelog](https://github.com/qlustered/diffcage/blob/master/CHANGELOG.md).
 
 MIT licensed.
