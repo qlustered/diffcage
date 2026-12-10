@@ -1,0 +1,30 @@
+version: 2
+updates:
+  # The actions in .github/workflows/. The CI templates in src/diffcage/ci/ aren't covered:
+  # update their pinned SHAs by hand when these change.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  # diffcage has no runtime dependencies; this keeps the dev tools in uv.lock current.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      dev:
+        patterns: ["*"]
+      dev-security:
+        applies-to: security-updates
+        patterns: ["*"]
