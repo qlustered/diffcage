@@ -78,3 +78,10 @@ pyrightconfig.json
 
 # Personal Claude Code instructions
 CLAUDE.local.md
+
+# Local issue tracking
+.beads/
+.beads-credential-key
+.dolt/
+*.db
+*.gate.lock*
