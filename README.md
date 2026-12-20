@@ -1,15 +1,69 @@
 # diffcage
 
-Vet and run untrusted pull requests in a monitored sandbox. **Trust the diff, not the author.**
-
-Running a PR's tests runs the PR's code: its `conftest.py`, every module the tests import, and
-whatever those do at import time. That code runs as you, next to your SSH keys, PyPI token,
-cloud credentials and shell config. It doesn't matter whether the author is a first-time
-contributor, a long-time one whose account was taken over, or a colleague whose laptop or coding
-agent was compromised. diffcage looks at what the PR changes and what its code does, not at who
-sent it.
+Run an untrusted pull request's tests on your own machine, without giving its code your
+credentials or a way out. **Trust the diff, not the author.**
 
 > Status: alpha. Linux only. Python projects that use uv and pytest.
+
+## Where it fits
+
+Running a PR's tests runs the PR's code: its `conftest.py`, every module the tests import, and
+whatever those do at import time. On your machine that code runs as you, next to your SSH keys,
+PyPI token, cloud credentials and shell config. It doesn't matter whether the author is a
+first-time contributor, a long-time one whose account was taken over, or a colleague whose
+laptop or coding agent was compromised. diffcage looks at what the PR changes and what its code
+does, not at who sent it.
+
+### The gap
+
+The usual tools for untrusted PRs never touch your machine, so they answer other questions:
+
+| The question | What answers it | Where it runs |
+|---|---|---|
+| Is this diff wrong or malicious? | You reading it, and AI review tools | Their servers |
+| Do the PR's tests pass? | CI on pull requests from forks | A throwaway runner without your secrets |
+| Can I run this PR here without it taking or leaving anything? | **diffcage** | Your machine |
+
+You reach the last row whenever CI isn't enough: a failure that CI only reports and you have to
+debug, a PR you want to finish yourself, a Python version or platform your CI doesn't have, or a
+local coding agent you want to point at the PR.
+
+A container or a VM also keeps a PR's code away from your files. diffcage adds the decisions
+that are easy to get wrong when you set that up by hand:
+
+- **No checkout.** The PR's files never land in a working tree, so direnv, your editor, git
+  hooks and your coding agent never load its `.envrc`, `.vscode/`, `.claude/` or `CLAUDE.md`.
+- **Only the code under test comes from the PR.** The lockfile, the dependencies and the pytest
+  config come from your branch, and the PR's build backend never runs.
+- **Nothing real is inside.** No network, a throwaway `$HOME` holding fake credentials, and
+  none of your environment: there is nothing to steal and nowhere to send it.
+- **You continue from the commit that was checked.** `diffcage branch` starts your work at
+  exactly that commit, not at whatever the fork holds by then.
+- **A reviewer that can only read.** `diffcage review` starts a coding agent that can't run,
+  write or fetch anything. Text in a PR can mislead what it says, but can't make it act.
+
+### Who it's for
+
+- Maintainers of Python packages who take PRs from people they don't know, and who sometimes
+  need to run that code themselves.
+- Anyone whose machine holds the right to publish: a PyPI token, an SSH key with push access,
+  cloud credentials. For a widely installed package, those are worth more to an attacker than
+  the machine is.
+- People who review PRs with a local coding agent, where the PR's config files and hidden text
+  are part of the attack.
+
+It is not for you if you never run PR code locally (CI on the fork's pull request plus a
+careful read of the diff covers you), or if your project isn't Python with uv and pytest on
+Linux.
+
+### What a clean report means
+
+The sandbox is what protects you. The monitoring (strace, fake credentials, an audit hook) is a
+tripwire: it catches code that wasn't written to hide from it, such as a credential stealer
+that reads `~/.ssh` and opens a socket. Code that works out where it is running and stays quiet
+gets a clean report. So a clean report means nothing was seen, not that the PR is safe. Reading
+the diff is still your job, and the triage step puts the risky parts of it in front of you
+first.
 
 ## What it does
 
@@ -135,9 +189,9 @@ Both are explained in [docs/how-it-works.md](https://github.com/qlustered/diffca
 ## What diffcage is not
 
 - **A sandbox is not a verdict.** Only code that runs is observed. A payload that waits for a
-  date, checks for CI or a sandbox, or sits on a branch the tests don't reach stays quiet. The
-  sandbox mirrors a developer machine to make that harder, and flags common checks such as
-  reading `TracerPid`, but reading the diff still matters, which is why triage comes first.
+  date, checks for CI or a sandbox, or sits on a branch the tests don't reach stays quiet.
+  diffcage flags common checks such as reading `TracerPid`, but code has other ways to tell it
+  is in a sandbox, so reading the diff still matters, which is why triage comes first.
 - **bwrap shares the host kernel.** It stops credential theft, exfiltration and persistence. It
   does not stop a kernel exploit. For that, run diffcage inside a throwaway VM.
 - **Tests that need the network fail.** There is no network at all inside the sandbox.
