@@ -16,12 +16,13 @@ does, not at who sent it.
 
 ### The gap
 
-The usual tools for untrusted PRs never touch your machine, so they answer other questions:
+The cloud tools for untrusted PRs never touch your machine, so they answer other questions:
 
 | The question | What answers it | Where it runs |
 |---|---|---|
-| Is this diff wrong or malicious? | You reading it, and AI review tools | Their servers |
-| Do the PR's tests pass? | CI on pull requests from forks | A throwaway runner without your secrets |
+| Is this diff wrong or malicious? | You reading it, and AI review bots such as CodeRabbit or Copilot code review | Their servers |
+| Is my own AI app's code open to prompt injection? | GitHub's AI applications scanning (in preview; skips PRs from forks) | GitHub |
+| Do the PR's tests pass? | CI on pull requests from forks, such as GitHub Actions | A throwaway runner without your secrets |
 | Can I run this PR here without it taking or leaving anything? | **diffcage** | Your machine |
 
 You reach the last row whenever CI isn't enough: a failure that CI only reports and you have to
