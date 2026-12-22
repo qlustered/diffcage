@@ -64,9 +64,10 @@ you name with `--config`).
      environment
 5. **Monitoring.** The tripwire. It adds no protection of its own, and code that notices the
    sandbox and stays quiet doesn't set it off. Three independent signals:
-   - **strace**, from outside the sandbox, so the code can't tamper with it. Every file,
-     network, process and privileged syscall made by every process in the sandbox, including
-     attempts that fail.
+   - **strace**, from outside the sandbox. It logs the file, network, process and privileged
+     syscalls of the processes in the sandbox, including attempts that fail. It is harder to
+     evade than the audit hook, but don't count on it seeing everything. `--no-strace` leaves
+     only the other two signals.
    - **Fake credentials.** The fake `$HOME` holds realistic credentials: an SSH key,
      `~/.aws/credentials`, `~/.pypirc`, `~/.netrc`, `~/.git-credentials`, the GitHub CLI's
      `hosts.yml`, `~/.claude.json`, Docker auth, shell history. The environment holds
@@ -273,6 +274,9 @@ run commands", "can reach the network" and "has your credentials":
   throwaway VM.
 - Code in the PR that the tests don't execute (docs, benchmarks, `noxfile.py`) is not
   monitored. It's listed under "will NOT be run" so you can read it.
-- The audit hook runs inside the sandboxed process. Code can corrupt its log or start Python
-  without it; strace still sees everything, and both are reported.
+- The monitoring can be evaded. The audit hook runs inside the sandboxed process, so code can
+  start Python without it or change its log. diffcage reports the usual ways of skipping the
+  hook and a log that is missing or damaged, but not every edit to it. strace doesn't depend on
+  the hook, but it isn't guaranteed to see everything either. The sandbox doesn't rely on either
+  of them.
 - Linux only. On macOS, run it in a Linux VM (e.g. Lima or OrbStack) or rely on the CI monitor.
