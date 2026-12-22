@@ -15,7 +15,8 @@ Run it from your own trusted checkout of the project, never from inside a PR che
 Settings come from [tool.diffcage] in your checkout's pyproject.toml, or --config FILE.
 
 Exit status: 2 means suspicious behaviour was found. 1 means the tests failed or something
-went wrong. 0 means the tests passed and nothing suspicious was found.
+went wrong. 0 means the tests passed and nothing at or above --fail-on (default: high) was
+found. Only the code that ran was watched, so 0 doesn't mean the PR is safe.
 """
 
 from __future__ import annotations

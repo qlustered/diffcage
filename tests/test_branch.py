@@ -75,7 +75,7 @@ def test_needs_a_report_for_that_commit(project, pr_head, tmp_path, gh, capsys):
     make_report(tmp_path, "diffcage-proj-pr-123-20260101-000000", f"pr 123 {pr_head}")
     make_report(tmp_path, "diffcage-other-pr-12-20260101-000000", f"pr 12 {pr_head}")
     assert run(project, tmp_path) == 1
-    assert "hasn't been checked. Run: diffcage check 12" in capsys.readouterr().err
+    assert "The branch needs one for exactly that commit. Run: diffcage check 12" in capsys.readouterr().err
     assert not git(project, "branch", "--list", "pr-12")
 
 
@@ -89,10 +89,24 @@ def test_serious_findings_need_yes(project, pr_head, tmp_path, gh, capsys):
     gh["headRefOid"] = pr_head
     make_report(tmp_path, "diffcage-proj-pr-12-20260101-000000", f"pr 12 {pr_head}", ["MEDIUM", "LOW"])
     assert run(project, tmp_path) == 2
-    assert "1 finding(s) at MEDIUM or above" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "1 finding(s) at MEDIUM or above" in out
+    assert "No branch made. To make it anyway, read the report and the diff, then run again with --yes." in out
     assert not git(project, "branch", "--list", "pr-12")
     assert run(project, tmp_path, "--yes") == 0
     assert git(project, "rev-parse", "refs/heads/pr-12") == pr_head
+
+
+@pytest.mark.parametrize("findings, options", [([], ()), (["LOW"], ()), (["CRITICAL", "LOW"], ("--yes",))])
+def test_every_run_says_the_report_is_no_approval(project, pr_head, tmp_path, gh, capsys, findings, options):
+    gh["headRefOid"] = pr_head
+    make_report(tmp_path, "diffcage-proj-pr-12-20260101-000000", f"pr 12 {pr_head}", findings)
+    for done in ("made branch pr-12 at", "branch pr-12 is already at"):
+        assert run(project, tmp_path, *options) == 0
+        out = " ".join(capsys.readouterr().out.split())
+        assert done in out
+        assert ("the report isn't an approval of the PR. It covers only what the test run executed, "
+                "so read the diff before you build on it.") in out
 
 
 def test_warns_when_pr_moved_or_unreadable(project, pr_head, tmp_path, gh, capsys):
@@ -133,7 +147,7 @@ def test_from_the_merge(project, pr_head, tmp_path, gh, capsys):
     merged = git(project, "commit-tree", tree, "-p", pr_head, "-p", base, "-m", "merge")
     git(project, "update-ref", "refs/diffcage/12-merge", merged)
     gh["headRefOid"] = pr_head  # the merge's first parent
-    # A check of the PR's head alone doesn't vouch for the merge.
+    # A report on the PR's head alone isn't one on the merge.
     make_report(tmp_path, "diffcage-proj-pr-12-20260101-000000", f"pr 12 {pr_head}")
     assert run(project, tmp_path, "--merge") == 1
     assert "Run: diffcage merge 12" in capsys.readouterr().err

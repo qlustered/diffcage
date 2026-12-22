@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-from .conftest import git
+from .conftest import GIT_ENV, git
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("DIFFCAGE_INTEGRATION") != "1"
@@ -124,3 +124,60 @@ def test_no_strace_says_only_the_hook_was_watching(trusted, tmp_path):
     for report in both_reports(proc, tmp_path / "out"):
         assert "While it ran, only the audit hook was watching (--no-strace)." in report
         assert "strace from outside" not in report
+
+
+@pytest.fixture
+def checkout_with_pr(trusted, tmp_path):
+    """A trusted checkout whose origin is a local repo with a PR 7, and the PR's commit. The PR changes
+    a file in the run paths and two outside them."""
+    origin, checkout = tmp_path / "origin", tmp_path / "checkout"
+    shutil.copytree(trusted, origin, ignore=shutil.ignore_patterns(".git"))
+    (origin / "pyproject.toml").write_text(PYPROJECT + 'repo = "org/victim"\nbase = "main"\n')
+    git(origin, "init", "-q", "-b", "main")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "base")
+    git(tmp_path, "clone", "-q", str(origin), str(checkout))
+    git(origin, "checkout", "-q", "--detach")
+    with open(origin / "victim" / "__init__.py", "a") as f:
+        f.write("\n\ndef sub(a, b):\n    return a - b\n")
+    (origin / "docs").mkdir()
+    (origin / "docs" / "index.md").write_text("hi\n")
+    (origin / "setup.py").write_text("print(1)\n")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "the PR")
+    git(origin, "update-ref", "refs/pull/7/head", "HEAD")
+    return checkout, git(origin, "rev-parse", "HEAD")
+
+
+def test_check_a_pr_then_branch(checkout_with_pr, tmp_path):
+    checkout, pr_head = checkout_with_pr
+    (tmp_path / "bin").mkdir()
+    gh = tmp_path / "bin" / "gh"  # so that GitHub is never asked about org/victim
+    gh.write_text("#!/bin/sh\nexit 1\n")
+    gh.chmod(0o755)
+    work_dirs = tmp_path / "work"
+    work_dirs.mkdir()
+
+    def diffcage(*args):
+        return subprocess.run(
+            [sys.executable, "-m", "diffcage.cli", "-C", str(checkout), "--tmp", str(work_dirs), *args],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
+            env={**os.environ, **GIT_ENV, "PATH": f"{gh.parent}{os.pathsep}{os.environ['PATH']}"})
+
+    proc = diffcage("check", "7", "--yes")
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
+    [work_dir] = work_dirs.iterdir()
+    for report in both_reports(proc, work_dir):
+        assert "not a verdict on it" in report
+        assert "Not run: 2 of the PR's 3 changed files. They are outside the run paths (victim, tests)" in report
+    assert "will NOT be run (only victim tests go into the sandbox):\n  docs/index.md\n  setup.py\n" in proc.stdout
+    to_read = (work_dir / "report" / "report.md").read_text().partition("### For you to read\n")[2]
+    assert "Changed files that were not run:\n\n```text\ndocs/index.md\nsetup.py\n```\n" in to_read
+
+    # The report is where `diffcage branch` looks for it, and for the commit it wants.
+    proc = diffcage("branch", "7")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"sandbox report: {work_dir}/report\n" in proc.stdout
+    assert "the report isn't an approval of the PR" in proc.stdout
+    assert git(checkout, "rev-parse", "refs/heads/pr-7") == pr_head
+    assert git(checkout, "rev-parse", "--abbrev-ref", "HEAD") == "main"  # not switched to

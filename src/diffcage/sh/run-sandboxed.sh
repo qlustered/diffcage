@@ -279,7 +279,7 @@ set -e
 echo "==> reports: $REPORT"
 
 if [[ $ANALYZE_RC == 2 ]]; then
-    echo "==> SUSPICIOUS BEHAVIOUR DETECTED (findings at or above '$FAIL_ON'). Review before trusting this PR." >&2
+    echo "==> SUSPICIOUS BEHAVIOUR DETECTED (findings at or above '$FAIL_ON'). Read the report before you do anything else with this PR." >&2
     exit 2
 elif [[ $ANALYZE_RC != 0 ]]; then
     die "analyzer failed (exit $ANALYZE_RC)"

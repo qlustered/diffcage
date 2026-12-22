@@ -1,13 +1,14 @@
 """`diffcage branch`: a local branch at the commit diffcage checked, for working on a PR.
 
-The branch starts at refs/diffcage/<N> (or <N>-merge with --merge), and only if a sandbox
-report exists for exactly that commit. It is not taken from whatever the fork holds now,
-which may have changed since the check. diffcage creates the branch but doesn't switch to
-it: a checkout puts the PR's files in your working tree, where your tools (direnv, your IDE,
-pre-commit) may act on them, so that step is yours.
+The branch starts at refs/diffcage/<N> (or <N>-merge with --merge), and only if a finished
+sandbox report exists for exactly that commit. That is a precondition, not an approval of the
+PR: the report covers only what the test run executed. The branch is not taken from whatever the
+fork holds now, which may have changed since the check. diffcage creates the branch but doesn't
+switch to it: a checkout puts the PR's files in your working tree, where your tools (direnv, your
+IDE, pre-commit) may act on them, so that step is yours.
 
-Exit status: 0 made (or already there), 2 the report has findings at MEDIUM or above (pass
---yes after reading it), 1 anything else.
+Exit status: 0 made (or already there), 2 the report has findings at MEDIUM or above and you
+didn't pass --yes, 1 anything else.
 """
 
 from __future__ import annotations
@@ -22,6 +23,10 @@ from diffcage.config import Config, ConfigError
 from diffcage.triage import make_visible
 
 SERIOUS = ("CRITICAL", "HIGH", "MEDIUM")
+# Printed whatever the findings: refusing to work without a report makes having one look like a pass.
+NOT_AN_APPROVAL = """\
+    The branch needs this report, but the report isn't an approval of the PR. It covers only what
+    the test run executed, so read the diff before you build on it."""
 
 
 def find_report(cfg: Config, tmp: str, pr: int, sha: str) -> str | None:
@@ -80,17 +85,18 @@ def make_branch(cfg: Config, tmp: str, pr: int, name: str | None, use_merge: boo
 
     report = find_report(cfg, tmp, pr, sha)
     if not report:
-        raise ConfigError(f"no sandbox report for {merge.short(sha)} ({ref}) in {tmp}, so it hasn't "
-                          f"been checked. Run: {redo}")
+        raise ConfigError(f"no sandbox report for {merge.short(sha)} ({ref}) in {tmp}. The branch "
+                          f"needs one for exactly that commit. Run: {redo}")
     serious = serious_findings(report)
     if serious is None:
         raise ConfigError(f"the sandbox run of {merge.short(sha)} didn't finish (no findings.json in "
                           f"{report}). Run: {redo}")
-    print(f"==> {ref} = {merge.short(sha)}, checked in {report}")
+    print(f"==> {ref} = {merge.short(sha)}, sandbox report: {report}")
+    print(NOT_AN_APPROVAL)
     if serious:
         print(f"    ! the report has {serious} finding(s) at MEDIUM or above: {report}/report.md")
         if not yes:
-            print("    No branch made. Read the report, and if you're satisfied, run again with --yes.")
+            print("    No branch made. To make it anyway, read the report and the diff, then run again with --yes.")
             return 2
 
     # Has the PR moved on since the check? The branch is the checked commit either way, but a
