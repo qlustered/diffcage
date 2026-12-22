@@ -40,7 +40,10 @@ you name with `--config`).
 
    Then it asks before running anything (`--yes` skips the question).
 3. **Run only what's needed.** Only your `run_paths` (say `src/`, `tests/` and `conftest.py`)
-   are extracted from the PR. Dependencies are installed from *your* `uv.lock`, hash-checked,
+   are extracted from the PR, with `git archive`. A submodule is empty in such an archive, and a
+   file that the PR's own `.gitattributes` marks `export-ignore` isn't in it. So the triage takes
+   its list of what will *not* be run from the archive and not from the run paths alone.
+   Dependencies are installed from *your* `uv.lock`, hash-checked,
    into a venv cached under `~/.cache/diffcage`. That is exactly what your own `uv sync`
    installs, so building an sdist there is no new risk. The pytest config (`pyproject.toml`,
    `pytest.ini`, `tox.ini`...) also comes from your checkout and is copied in last, so a
@@ -99,8 +102,9 @@ you name with `--config`).
 
    `report.md` has these parts:
    - **What was watched**, and what wasn't: whether strace and the audit hook were on, and how
-     many of the PR's changed files are outside your `run_paths` and were not run. It's there
-     whatever the findings are, and the terminal summary ends with the same lines.
+     many of the PR's changed files were not run because their changes didn't get into the
+     sandbox. It's there whatever the findings are, and the terminal summary ends with the same
+     lines.
    - **Findings**, ranked as above. Only these can make the exit status 2, here or in
      `diffcage branch`.
    - **For you to read:** pointers, not findings. They have no severity and no effect on the exit
@@ -110,7 +114,7 @@ you name with `--config`).
    Reports go to `report/` in the work dir that the output names
    (`$TMPDIR/diffcage-<project>-pr-<N>-<timestamp>/`): `report.md`, `findings.json`,
    `strace.log`, the raw pytest output, and `triage.json`, which holds the hidden-text findings
-   and the changed files (for each: its status, whether it is in the run paths, whether it is
+   and the changed files (for each: its status, whether the sandbox got the change, whether it is
    binary, and the line numbers it adds). The audit log is next to it, in `audit/`.
 
 A clean run of your own test suite should have no MEDIUM or higher findings: check with
@@ -286,10 +290,11 @@ run commands", "can reach the network" and "has your credentials":
 - bwrap shares the host kernel. It stops the realistic attacks (credential theft,
   exfiltration, persistence) but not a kernel exploit. For that level, run diffcage inside a
   throwaway VM.
-- Code in the PR that the tests don't execute is not monitored. Changed files outside the run
-  paths (docs, benchmarks, `noxfile.py`) are listed under "will NOT be run" before the run, and
-  under "For you to read" in the report, so you can read them. Changed code inside the run paths
-  that the tests don't reach isn't listed.
+- Code in the PR that the tests don't execute is not monitored. Changed files that don't get into
+  the sandbox (those outside the run paths, such as docs, benchmarks and `noxfile.py`, and
+  submodules and `export-ignore` files inside them) are listed under "will NOT be run" before the
+  run, and under "For you to read" in the report, so you can read them. Changed code that does get
+  into the sandbox but that the tests don't reach isn't listed.
 - The monitoring can be evaded. The audit hook runs inside the sandboxed process, so code can
   start Python without it or change its log. diffcage reports the usual ways of skipping the
   hook and a log that is missing or damaged, but not every edit to it. strace doesn't depend on

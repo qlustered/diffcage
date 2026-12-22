@@ -5,7 +5,7 @@ Trusted code, untrusted input. Everything read here (diffs, file names, commit m
 PR's title and description) is attacker-controlled text.
 
     python -I -m diffcage.triage sanitize < text          # make text safe to show in a terminal
-    python -I -m diffcage.triage scan --repo-root DIR --from MB --to REF --run-path PATH...
+    python -I -m diffcage.triage scan --repo-root DIR --from MB --to REF --run-path PATH... --archive TAR
                                       [--github OWNER/NAME --pr N] [--json OUT]
                                       # the changed files that won't be run, and hidden text
     python -I -m diffcage.triage labeler [--extra GLOB]   # labeler.yml for actions/labeler
@@ -22,6 +22,7 @@ import json
 import re
 import subprocess
 import sys
+import tarfile
 import unicodedata
 
 # Paths a PR can change to run code outside the tests, change what runs, or steer an agent or
@@ -145,8 +146,9 @@ def make_visible(text: str) -> str:
 
 def show_path(path: str) -> str:
     """A path made safe to print on one line. make_visible keeps newlines and tabs, and a file
-    name with a newline in it could forge a line of output."""
-    return make_visible(path).replace("\n", "?").replace("\t", "?")
+    name with a newline in it could forge a line of output. Some programs also break lines at
+    U+2028 and U+2029."""
+    return re.sub("[\n\t\u2028\u2029]", "?", make_visible(path))
 
 
 def _is_emoji_context(text: str, i: int) -> bool:
@@ -274,16 +276,31 @@ def _patch_files(patch: str) -> dict[str, dict]:
     return files
 
 
-def changed_files(root: str, base: str, head: str, run_paths: list[str]) -> list[dict]:
+def archived_files(tar_path: str) -> set[str]:
+    """The files and symlinks in a tar made by git archive, as raw git paths (decoded like _git
+    does). Directories don't count: that is all git archive writes for a submodule."""
+    with tarfile.open(tar_path, "r:", encoding="utf-8", errors="surrogateescape") as tar:
+        return {m.name for m in tar if m.isfile() or m.issym()}
+
+
+def changed_files(root: str, base: str, head: str, run_paths: list[str], archived: set[str]) -> list[dict]:
     """One entry per file that differs between `base` and `head`, in git's order:
 
-    path          as it is in git, so not safe to print: use show_path. Bytes that aren't UTF-8
-                  are written as \\xNN.
-    status        A, M, D or T (a type change, e.g. a file replaced by a symlink)
-    in_run_paths  it is one of `run_paths` or is under one
-    binary        git shows "Binary files differ" instead of lines
-    added         [first, last] line numbers of each run of added lines, in the new version
+    path        as it is in git, so not safe to print: use show_path. Bytes that aren't UTF-8 are
+                written as \\xNN.
+    status      A, M, D or T (a type change, e.g. a file replaced by a symlink)
+    in_sandbox  the sandbox gets the change: the file is in `archived`, or it is deleted from the
+                `run_paths` and isn't. Being in the run paths isn't enough: the PR's .gitattributes
+                can keep a file out of the archive, submodules are empty in it, and a merge can
+                move a file elsewhere.
+    binary      git shows "Binary files differ" instead of lines
+    added       [first, last] line numbers of each run of added lines, in the new version
     """
+    def in_sandbox(status: str, path: str) -> bool:
+        if status == "D":
+            return path not in archived and any(path == p or path.startswith(p + "/") for p in run_paths)
+        return path in archived
+
     # The user's git config can leave out submodules or show them as a log, drop the a/ and b/, and
     # join hunks that are close together. Set all of that here.
     names = _git(root, "diff", "--no-renames", "--ignore-submodules=none", "--name-status", "-z",
@@ -294,7 +311,7 @@ def changed_files(root: str, base: str, head: str, run_paths: list[str]) -> list
         "--inter-hunk-context=0", base, head))
     return [{"path": path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace"),
              "status": status,
-             "in_run_paths": any(path == p or path.startswith(p + "/") for p in run_paths),
+             "in_sandbox": in_sandbox(status, path),
              **patch[path]}
             for status, path in zip(names[::2], names[1::2], strict=True)]
 
@@ -348,6 +365,8 @@ def main(argv=None) -> int:
     s.add_argument("--to", dest="head", required=True)
     s.add_argument("--run-path", action="append", required=True, metavar="PATH",
                    help="a file or dir that goes into the sandbox. Repeatable.")
+    s.add_argument("--archive", required=True, metavar="TAR",
+                   help="a git archive of the run paths, for the names of the files that the sandbox gets")
     s.add_argument("--github")
     s.add_argument("--pr", type=int)
     s.add_argument("--json")
@@ -367,9 +386,9 @@ def main(argv=None) -> int:
     if a.cmd == "globs":
         print("\n".join(risky_globs()))
         return 0
-    files = changed_files(a.repo_root, a.base, a.head, a.run_path)
+    files = changed_files(a.repo_root, a.base, a.head, a.run_path, archived_files(a.archive))
     print(f"==> changed files that will NOT be run (only {' '.join(a.run_path)} go into the sandbox):")
-    for path in [show_path(f["path"]) for f in files if not f["in_run_paths"]] or ["(none)"]:
+    for path in [show_path(f["path"]) for f in files if not f["in_sandbox"]] or ["(none)"]:
         print(f"  {path}")
     print("\n==> hidden text in the PR (invisible or bidi Unicode, off-screen code, HTML comments):")
     findings, notes = scan(a.repo_root, a.base, a.head, a.github, a.pr)

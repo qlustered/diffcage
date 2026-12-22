@@ -109,10 +109,20 @@ def test_scan_repo(repo, commit):
 def test_show_path():
     assert triage.show_path("docs/a b.md") == "docs/a b.md"
     assert triage.show_path("a\n==> no risky\tfiles\r\x1b[2J\u202e") == "a?==> no risky?files??[2J<U+202E>"
+    # Everything str.splitlines() breaks at.
+    assert triage.show_path("a\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029b") == "a??????????b"
+
+
+def archive(repo, *run_paths):
+    """The archive that sandbox-pr.sh would make of HEAD."""
+    tar = repo.parent / "src.tar"
+    git(repo, "archive", "-o", str(tar), "HEAD", "--", *run_paths)
+    return tar
 
 
 def summary(repo, base, *run_paths):
-    return triage.changed_files(str(repo), base, "HEAD", list(run_paths))
+    archived = triage.archived_files(archive(repo, *run_paths)) if run_paths else set()
+    return triage.changed_files(str(repo), base, "HEAD", list(run_paths), archived)
 
 
 def test_changed_files(repo, commit):
@@ -132,7 +142,7 @@ def test_changed_files(repo, commit):
     commit({"empty.py": "", "moved.py": "moved\n", "new.py": "a\nb\nc", "pkg/a.py": "x = 1\ny = 2\n"})
 
     assert summary(repo, base, "pkg") == [
-        {"path": path, "status": status, "in_run_paths": path == "pkg/a.py", "binary": binary, "added": added}
+        {"path": path, "status": status, "in_sandbox": path == "pkg/a.py", "binary": binary, "added": added}
         for path, status, binary, added in [
             ("blob", "M", True, []),
             ("blob-to-link", "T", False, [[1, 1]]),  # the new version is a line: the link's target
@@ -145,17 +155,31 @@ def test_changed_files(repo, commit):
             ("new.py", "A", False, [[1, 3]]),
             ("pkg/a.py", "M", False, [[2, 2]]),
         ]]
-    assert triage.changed_files(str(repo), "HEAD", "HEAD", ["pkg"]) == []
+    assert summary(repo, "HEAD", "pkg") == []
 
 
-def test_changed_files_run_paths(repo, commit):
+def test_changed_files_in_sandbox(repo, commit):
+    run_paths = ["pkg", "conftest.py", "src/lib"]
     base = commit({"README": "x"})
     inside = {"conftest.py", "pkg/a.py", "pkg/sub/b.py", "src/lib/c.py"}
     outside = {"conftest.py.bak", "docs/pkg/a.py", "pkg.py", "pkg2/x.py", "src/libs.py", "sub/conftest.py"}
-    commit(dict.fromkeys(inside | outside, "x\n"))
-    files = summary(repo, base, "pkg", "conftest.py", "src/lib")
-    assert {f["path"] for f in files if f["in_run_paths"]} == inside
-    assert {f["path"] for f in files if not f["in_run_paths"]} == outside
+    added = commit(dict.fromkeys(inside | outside, "x\n"))
+    (repo / "pkg" / "link.py").symlink_to("a.py")
+    commit({})
+
+    def split(files):
+        return tuple({f["path"] for f in files if f["in_sandbox"] is value} for value in (True, False))
+
+    assert split(summary(repo, base, *run_paths)) == (inside | {"pkg/link.py"}, outside)
+
+    # Deleted: the sandbox has the change if the file was in the run paths and is gone.
+    git(repo, "rm", "-q", *inside, *outside)
+    commit({})
+    files = triage.changed_files(str(repo), added, "HEAD", run_paths, set())
+    assert split([f for f in files if f["status"] == "D"]) == (inside, outside)
+    # A merge can keep a file that the PR deletes.
+    kept = triage.changed_files(str(repo), added, "HEAD", run_paths, {"pkg/a.py"})
+    assert split([f for f in kept if f["status"] == "D"]) == (inside - {"pkg/a.py"}, outside | {"pkg/a.py"})
 
 
 def test_changed_files_added_lines(repo, commit):
@@ -168,7 +192,7 @@ def test_changed_files_added_lines(repo, commit):
             # Shown as "+++ b/a.txt" and so on: only what git writes itself may count.
             "b.txt": "one\n++ b/a.txt\ndiff --git a/a.txt b/a.txt\n@@ -1 +100,5 @@\nBinary files \n"
                      "x\r@@ -1 +200 @@\f@@ -1 +300 @@\u2028@@ -1 +400 @@\ntwo\nlast\n"})
-    assert [(f["path"], f["binary"], f["added"]) for f in summary(repo, base, "pkg")] == [
+    assert [(f["path"], f["binary"], f["added"]) for f in summary(repo, base)] == [
         ("a.txt", False, [[2, 2], [10, 11]]), ("b.txt", False, [[2, 6], [8, 8]])]
 
 
@@ -180,6 +204,10 @@ def test_changed_files_added_lines(repo, commit):
     (b"back\\slash.py", "back\\slash.py"),
     ("caf\u00e9.py".encode(), "caf\u00e9.py"),
     (b"bad\xff.py", "bad\\xff.py"),
+    # Over 100 bytes git stores the name in another way in the archive.
+    (b"n" * 150 + b".py", "n" * 150 + ".py"),
+    (b"n" * 150 + b"\xff\n.py", "n" * 150 + "\\xff\n.py"),
+    (b"d" * 90 + b"/" + b"n" * 90 + b"\xff.py", "d" * 90 + "/" + "n" * 90 + "\\xff.py"),
 ])
 def test_changed_files_names(repo, commit, name, path):
     base = commit({"README": "x"})
@@ -189,7 +217,7 @@ def test_changed_files_names(repo, commit, name, path):
         f.write("x = 1\n")
     commit({})
     files = summary(repo, base, "pkg")
-    assert files == [{"path": f"pkg/{path}", "status": "A", "in_run_paths": True, "binary": False,
+    assert files == [{"path": f"pkg/{path}", "status": "A", "in_sandbox": True, "binary": False,
                       "added": [[1, 1]]}]
     files[0]["path"].encode()  # no lone surrogates, so it can be printed
 
@@ -203,7 +231,7 @@ def test_changed_files_ignores_git_config(repo, commit):
     for key, value in [("noprefix", "true"), ("interHunkContext", "5"), ("submodule", "log"),
                        ("ignoreSubmodules", "all")]:
         git(repo, "config", f"diff.{key}", value)
-    assert [(f["path"], f["added"]) for f in summary(repo, base, "pkg")] == [
+    assert [(f["path"], f["added"]) for f in summary(repo, base)] == [
         ("a.py", [[1, 1], [3, 3]]), ("sub", [[1, 1]])]
 
 
@@ -212,11 +240,12 @@ def test_cli_scan(repo, commit, tmp_path, capsys):
     commit({"a.py": "x = '\u202e'\n", "docs/new\nline.md": "hi\n"})
     out = tmp_path / "t.json"
     assert triage.main(["scan", "--repo-root", str(repo), "--from", base, "--to", "HEAD",
-                        "--run-path", "a.py", "--run-path", "tests", "--json", str(out)]) == 0
+                        "--run-path", "a.py", "--run-path", "tests", "--archive", str(archive(repo, "a.py")),
+                        "--json", str(out)]) == 0
     data = json.loads(out.read_text())
     assert set(data) == {"findings", "files"}
     assert [f["severity"] for f in data["findings"]] == ["HIGH"]
-    assert [(f["path"], f["in_run_paths"]) for f in data["files"]] == [
+    assert [(f["path"], f["in_sandbox"]) for f in data["files"]] == [
         ("a.py", True), ("docs/new\nline.md", False)]
     shown = capsys.readouterr().out
     assert shown.startswith("==> changed files that will NOT be run (only a.py tests go into the sandbox):\n"

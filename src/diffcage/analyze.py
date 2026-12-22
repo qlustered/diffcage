@@ -576,8 +576,8 @@ class Analyzer:
         return sorted(self.findings.values(), key=lambda f: (RANK[f["severity"]], f["category"], f["detail"]))
 
     def not_run(self):
-        """The PR's changed files that never went into the sandbox."""
-        return [f["path"] for f in self.changed_files or [] if not f["in_run_paths"]]
+        """The PR's changed files whose changes never went into the sandbox."""
+        return [f["path"] for f in self.changed_files or [] if not f["in_sandbox"]]
 
     def coverage(self, listed):
         """What was watched and what wasn't, as (label, text) pairs for both reports. `listed` says
@@ -597,13 +597,18 @@ class Analyzer:
         if self.changed_files is None:
             not_run = (f"everything else in the directory. Only the run paths ({run_paths}) were copied into the "
                        "sandbox. There is no diff here, so this report can't say which changed files that left out.")
+        elif not self.changed_files:
+            not_run = "nothing to list: the PR has no changed files."
         else:
-            count = f"{len(self.not_run())} of the PR's {len(self.changed_files)} changed files"
+            # These have to hold for a deleted file too, and for a merge, whose files can differ from the PR's.
+            not_run = f"{len(self.not_run())} of the PR's {len(self.changed_files)} changed files. "
             if self.not_run():
-                not_run = f"{count}. They are outside the run paths ({run_paths}) and are listed {listed}."
+                not_run += ("The sandbox didn't get the PR's version of them: it gets only the run paths "
+                            f"({run_paths}), without submodules or files marked `export-ignore`. They are "
+                            f"listed {listed}.")
             else:
-                not_run = (f"{count}: all are inside the run paths ({run_paths}). Being copied into the sandbox "
-                           "doesn't mean the tests executed them.")
+                not_run += (f"None of them was left out when the run paths ({run_paths}) were copied into the "
+                            "sandbox, but that doesn't mean the tests executed them.")
         return [
             ("Watched", watched),
             ("Not watched", "code the tests didn't reach, and anything that waits for another time, machine or "

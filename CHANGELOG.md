@@ -4,14 +4,16 @@
 
 - Every report now says what was watched and what wasn't, in `report.md` and at the end of the
   terminal summary: which signals were on, and how many of the PR's changed files were not run.
-  `diffcage run` has no diff, so there it says only that the run paths were copied. The sentence
-  "No suspicious behaviour was observed." is gone: it read as a verdict.
+  That count comes from what is extracted for the sandbox, not from the path alone, so it includes
+  submodules and files that the PR marks `export-ignore` in the run paths, and files that a merge
+  moves out of them. `diffcage run` has no diff, so there it says only that the run paths were
+  copied. The sentence "No suspicious behaviour was observed." is gone: it read as a verdict.
 - `report.md` has a new section, "For you to read": pointers with no severity and no effect on the
   exit status or on `diffcage branch`. The first is the list of changed files that were not run.
 - `triage.json` in the report dir is now an object instead of a list. `findings` holds what the
   list held, and `files` has one entry per changed file: `path`, `status` (`A`, `M`, `D` or `T`),
-  `in_run_paths`, `binary`, and `added`, the `[first, last]` line numbers of each run of added
-  lines.
+  `in_sandbox` (whether the sandbox got the change), `binary`, and `added`, the `[first, last]`
+  line numbers of each run of added lines.
 - `diffcage branch` says each time that the report it needs is not an approval of the PR, and that
   you should read the diff before building on it.
 - Exit statuses haven't changed.

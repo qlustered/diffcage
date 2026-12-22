@@ -179,8 +179,8 @@ LOW_READ = '11 12:00:01 openat(AT_FDCWD</work>, "/etc/hostname", O_RDONLY) = 3'
 KEY_READ = '11 12:00:01 openat(AT_FDCWD</work>, "/home/alice/.ssh/id_ed25519", O_RDONLY) = 3'
 
 
-def changed(path, in_run_paths=False):
-    return {"path": path, "status": "M", "in_run_paths": in_run_paths, "binary": False, "added": [[2, 2], [10, 14]]}
+def changed(path, in_sandbox=False):
+    return {"path": path, "status": "M", "in_sandbox": in_sandbox, "binary": False, "added": [[2, 2], [10, 14]]}
 
 
 def reports(lines=(), files=None, traced=True, hook=True):
@@ -219,7 +219,9 @@ def test_changed_files_that_were_not_run_are_counted_and_all_listed():
     # No cap on the number of files or the length of a name: either would hide some of it.
     outside = [f"docs/{i}.md" for i in range(500)] + ["x" * 600 + "/evil.pth"]
     markdown, text = reports([LOW_READ], [changed("pkg/a.py", True)] + [changed(p) for p in outside])
-    count = "Not run: 501 of the PR's 502 changed files. They are outside the run paths (pkg, tests) and are listed "
+    count = ("Not run: 501 of the PR's 502 changed files. The sandbox didn't get the PR's version of them: "
+             "it gets only the run paths (pkg, tests), without submodules or files marked export-ignore. "
+             "They are listed ")
     assert count + 'under "For you to read".' in plain(markdown)
     assert count + "in report.md." in text
     assert "docs/7.md" not in text
@@ -230,11 +232,18 @@ def test_changed_files_that_were_not_run_are_counted_and_all_listed():
     assert headings == ["## diffcage report", "### What was watched", "### Findings", "### For you to read"]
 
 
-def test_all_changed_files_in_the_run_paths():
+def test_all_changed_files_in_the_sandbox():
     markdown, text = reports(files=[changed("pkg/a.py", True), changed("tests/test_a.py", True)])
     for report in (markdown, text):
-        assert ("Not run: 0 of the PR's 2 changed files: all are inside the run paths (pkg, tests). Being copied into "
-                "the sandbox doesn't mean the tests executed them.") in plain(report)
+        assert ("Not run: 0 of the PR's 2 changed files. None of them was left out when the run paths (pkg, tests) "
+                "were copied into the sandbox, but that doesn't mean the tests executed them.") in plain(report)
+    assert "For you to read" not in markdown
+
+
+def test_a_pr_without_changed_files():
+    markdown, text = reports(files=[])
+    for report in (markdown, text):
+        assert "Not run: nothing to list: the PR has no changed files.\n" in plain(report)
     assert "For you to read" not in markdown
 
 

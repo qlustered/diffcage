@@ -31,12 +31,13 @@
 #
 # What it does:
 #   1. Fetches the PR's commits into refs/diffcage/<N> (just objects: no checkout, no hooks).
-#   2. Shows which files changed, which of them will NOT be run, hidden text (invisible or
-#      bidi Unicode, off-screen code) in the PR, and the full diff of "risky" files (build
-#      config, test harness, CI, agent config, pickles), with control characters stripped
-#      and invisible characters shown, so the diff can't hide lines or inject terminal escapes.
-#   3. After you confirm, extracts only the PR's run paths and runs them with run-sandboxed.sh
-#      (bubblewrap + strace + fake credentials + audit hook).
+#   2. Shows which files changed, which of them will NOT be run (git archive leaves them out, see
+#      step 3), hidden text (invisible or bidi Unicode, off-screen code) in the PR, and the full
+#      diff of "risky" files (build config, test harness, CI, agent config, pickles), with control
+#      characters stripped and invisible characters shown, so the diff can't hide lines or inject
+#      terminal escapes.
+#   3. After you confirm, extracts only the PR's run paths (with git archive) and runs them with
+#      run-sandboxed.sh (bubblewrap + strace + fake credentials + audit hook).
 #
 # Run this from your own trusted checkout, never from inside a PR checkout.
 set -euo pipefail
@@ -125,10 +126,32 @@ cleanup() { rm -rf "${TMP_FILES[@]}"; }
 trap cleanup EXIT
 TRIAGE=$(mktemp "${TMPDIR:-/tmp}/diffcage-$NAME-pr-$PR-triage.XXXXXX")
 TMP_FILES+=("$TRIAGE")
+NAMES_TAR=$(mktemp "${TMPDIR:-/tmp}/diffcage-$NAME-pr-$PR-tar.XXXXXX")
+TMP_FILES+=("$NAMES_TAR")
+PATHS=()
+for p in "${RUN_PATHS[@]}"; do
+    "${G[@]}" cat-file -e "$TEST_SHA:$p" 2>/dev/null && PATHS+=("$p")
+done
+# The PR's .gitattributes can have git archive start programs from your git config: a filter (e.g.
+# git-lfs), or gpg for the signature placeholders of export-subst. The triage needs only the names,
+# which don't depend on them, so switch them off: nothing like that runs before you confirm.
+NO_PROGRAMS=(-c gpg.program=false -c gpg.openpgp.program=false -c gpg.x509.program=false -c gpg.ssh.program=false)
+while IFS= read -r -d '' key; do
+    case "$key" in
+        *.smudge|*.process) NO_PROGRAMS+=(-c "$key=") ;;
+        *.required) NO_PROGRAMS+=(-c "$key=false") ;;
+    esac
+done < <("${G[@]}" config --null --name-only --get-regexp '^filter\.')
+if [[ ${#PATHS[@]} -gt 0 ]]; then
+    "${G[@]}" "${NO_PROGRAMS[@]}" archive --format=tar "$TEST_SHA" -- "${PATHS[@]}" >"$NAMES_TAR" ||
+        die "git archive of the run paths failed"
+else
+    tar -cf "$NAMES_TAR" -T /dev/null   # empty: without paths git archive would pack the whole repo
+fi
 echo
 # Prints the changed files that will not be run and the hidden text, and saves both for the report.
 "$PY" -I -m diffcage.triage scan --repo-root "$REPO" --from "$MB" --to "$PR_REF" \
-    "${RUN_PATHS[@]/#/--run-path=}" ${GITHUB:+--github "$GITHUB" --pr "$PR"} --json "$TRIAGE"
+    "${RUN_PATHS[@]/#/--run-path=}" --archive "$NAMES_TAR" ${GITHUB:+--github "$GITHUB" --pr "$PR"} --json "$TRIAGE"
 
 RISKY_FILES=$("${G[@]}" diff --no-color --no-ext-diff --no-renames --name-only "$MB" "$PR_REF" -- "${RISKY[@]}" | sanitize)
 echo
@@ -155,12 +178,9 @@ fi
 
 SRC=$(mktemp -d "${TMPDIR:-/tmp}/diffcage-$NAME-pr-$PR-src.XXXXXX")
 TMP_FILES+=("$SRC")
-PATHS=()
-for p in "${RUN_PATHS[@]}"; do
-    "${G[@]}" cat-file -e "$TEST_SHA:$p" 2>/dev/null && PATHS+=("$p")
-done
 [[ ${#PATHS[@]} -gt 0 ]] || die "the PR has none of the run paths: ${RUN_PATHS[*]}"
-"${G[@]}" archive --format=tar "$TEST_SHA" -- "${PATHS[@]}" | tar -x -C "$SRC"
+# Not tar's own exit status: it is 2, which means "suspicious" here.
+"${G[@]}" archive --format=tar "$TEST_SHA" -- "${PATHS[@]}" | tar -x -C "$SRC" || die "extracting the run paths failed"
 
 DEPS=$REPO
 if [[ $DEPS_FROM == merge-base ]]; then
