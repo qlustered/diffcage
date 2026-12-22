@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run untrusted Python code (a PR's sources and tests) inside a bubblewrap sandbox, under
 # strace, with fake credentials planted in a fake $HOME, then report anything suspicious
-# the code did or tried to do.
+# the code did or tried to do, and what was and wasn't watched.
 #
 # Internal: `diffcage check` and `diffcage run` start this with the settings from
 # [tool.diffcage]. Run those instead.
@@ -22,7 +22,9 @@
 #   --fail-on LEVEL      critical|high|medium|low: findings at or above this fail the run (default: high)
 #   --monitor-only       exit status reflects only the findings, not test failures (for CI)
 #   --no-strace          skip syscall tracing (faster; detection then relies on the in-process audit hook)
-#   --triage FILE        hidden-text findings from the diff triage (JSON), merged into the report
+#   --triage FILE        the diff triage (JSON from diffcage.triage scan): its hidden-text findings and
+#                        the changed files go into the report. Without it the report says there is
+#                        no diff, so a FILE that is missing or incomplete is an error (exit 1).
 #
 # Environment:
 #   DIFFCAGE_TOOL_PYTHON   the Python that diffcage is installed in (default: python3)
@@ -259,14 +261,14 @@ set -e
 # ---------------------------------------------------------------------------
 "$PY" -I -m diffcage.analyze snapshot "$H" "$REPORT/home-after.json"
 printf '%s\n' "${DIFFCAGE_ALLOW:-[]}" >"$REPORT/allow.json"
-if [[ -n $TRIAGE && -f $TRIAGE ]]; then cp "$TRIAGE" "$REPORT/triage.json"; fi
+if [[ -n $TRIAGE ]]; then cp "$TRIAGE" "$REPORT/triage.json"; fi
 echo
 echo "==> pytest exit status: $PYTEST_RC"
 set +e
 "$PY" -I -m diffcage.analyze report \
     ${TRACE:+--strace "$REPORT/strace.log"} \
     --audit "$WORK/audit/events.jsonl" \
-    --home "$HOME" --src-root /work \
+    --home "$HOME" --src-root /work "${PRESENT[@]/#/--run-path=}" \
     --allow-root "$VENV" --allow-root "$BASE_PREFIX" --allow-root "$BASE_PREFIX_REAL" --allow-root "$PY_LINK_PREFIX" \
     --allow-file "$REPORT/allow.json" --canaries "$WORK/canaries.json" \
     ${TRIAGE:+--triage "$REPORT/triage.json"} \

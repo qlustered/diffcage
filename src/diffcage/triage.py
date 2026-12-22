@@ -1,17 +1,23 @@
-"""Triage of a PR before anything runs: risky files, and text that hides itself.
+"""Triage of a PR before anything runs: risky files, what will not be run, and text that hides
+itself.
 
 Trusted code, untrusted input. Everything read here (diffs, file names, commit messages, the
 PR's title and description) is attacker-controlled text.
 
     python -I -m diffcage.triage sanitize < text          # make text safe to show in a terminal
-    python -I -m diffcage.triage scan --repo-root DIR --from MB --to REF [--github OWNER/NAME --pr N]
-                                      [--json OUT]       # hidden-text findings for the report
+    python -I -m diffcage.triage scan --repo-root DIR --from MB --to REF --run-path PATH...
+                                      [--github OWNER/NAME --pr N] [--json OUT]
+                                      # the changed files that won't be run, and hidden text
     python -I -m diffcage.triage labeler [--extra GLOB]   # labeler.yml for actions/labeler
+
+The JSON that scan writes for the report is {"findings": [...], "files": [...]}: the hidden-text
+findings (see finding()), and one entry per changed file (see changed_files()).
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import re
 import subprocess
@@ -137,6 +143,12 @@ def make_visible(text: str) -> str:
     return INVISIBLE_RE.sub(lambda m: f"<U+{ord(m.group()):04X}>", CONTROL_RE.sub("?", text))
 
 
+def show_path(path: str) -> str:
+    """A path made safe to print on one line. make_visible keeps newlines and tabs, and a file
+    name with a newline in it could forge a line of output."""
+    return make_visible(path).replace("\n", "?").replace("\t", "?")
+
+
 def _is_emoji_context(text: str, i: int) -> bool:
     """A single variation selector or ZWJ that is part of an emoji sequence, e.g. U+2764 U+FE0F."""
     prev = text[i - 1] if i else ""
@@ -236,6 +248,57 @@ def _git(root: str, *args: str) -> str:
     return proc.stdout.decode("utf-8", "surrogateescape")
 
 
+# The lines of a -U0 patch that git writes itself: "diff --git" starts a file, "@@" starts a hunk,
+# and "Binary files" stands in for the hunks. Lines from the PR's files follow a "+" or a "-", so
+# they can't match. "+++ " can't be used to find the file: an added line "++ b/x" looks the same.
+PATCH_RE = re.compile(r"^(?:diff --git (?P<names>.+)|@@ -\S+ \+(?P<first>\d+)(?:,(?P<count>\d+))? @@"
+                      r"|(?P<binary>Binary files ))", re.M)
+
+
+def _patch_files(patch: str) -> dict[str, dict]:
+    """{path: {"binary": ..., "added": ...}} for each file in a -U0 patch, see changed_files()."""
+    files: dict[str, dict] = {}
+    for m in PATCH_RE.finditer(patch):
+        if m["names"]:
+            # a/X b/X, or "a/X" "b/X" with X quoted. Renames are off, so both halves are the same.
+            path = m["names"][len(m["names"]) // 2 + 1:]
+            if path.startswith('"'):
+                path = ast.literal_eval("b" + path).decode("utf-8", "surrogateescape")
+            # A type change comes as a delete and then a create. The second is the new version.
+            entry = files[path[2:]] = {"binary": False, "added": []}
+        elif m["binary"]:
+            entry["binary"] = True
+        elif m["count"] != "0":
+            first = int(m["first"])
+            entry["added"].append([first, first + int(m["count"] or 1) - 1])
+    return files
+
+
+def changed_files(root: str, base: str, head: str, run_paths: list[str]) -> list[dict]:
+    """One entry per file that differs between `base` and `head`, in git's order:
+
+    path          as it is in git, so not safe to print: use show_path. Bytes that aren't UTF-8
+                  are written as \\xNN.
+    status        A, M, D or T (a type change, e.g. a file replaced by a symlink)
+    in_run_paths  it is one of `run_paths` or is under one
+    binary        git shows "Binary files differ" instead of lines
+    added         [first, last] line numbers of each run of added lines, in the new version
+    """
+    # The user's git config can leave out submodules or show them as a log, drop the a/ and b/, and
+    # join hunks that are close together. Set all of that here.
+    names = _git(root, "diff", "--no-renames", "--ignore-submodules=none", "--name-status", "-z",
+                 base, head).split("\0")[:-1]
+    patch = _patch_files(_git(
+        root, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0",
+        "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+        "--inter-hunk-context=0", base, head))
+    return [{"path": path.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace"),
+             "status": status,
+             "in_run_paths": any(path == p or path.startswith(p + "/") for p in run_paths),
+             **patch[path]}
+            for status, path in zip(names[::2], names[1::2], strict=True)]
+
+
 def pr_text(github: str, pr: int) -> dict | None:
     try:
         proc = subprocess.run(["gh", "pr", "view", str(pr), "--repo", github, "--json", "title,body"],
@@ -278,10 +341,13 @@ def main(argv=None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("sanitize", help="stdin to stdout, with control and invisible characters shown")
-    s = sub.add_parser("scan", help="hidden text in a PR's diff, commit messages and description")
+    s = sub.add_parser("scan", help="the changed files that won't be run, and hidden text in a PR's "
+                                    "diff, commit messages and description")
     s.add_argument("--repo-root", required=True)
     s.add_argument("--from", dest="base", required=True)
     s.add_argument("--to", dest="head", required=True)
+    s.add_argument("--run-path", action="append", required=True, metavar="PATH",
+                   help="a file or dir that goes into the sandbox. Repeatable.")
     s.add_argument("--github")
     s.add_argument("--pr", type=int)
     s.add_argument("--json")
@@ -301,6 +367,11 @@ def main(argv=None) -> int:
     if a.cmd == "globs":
         print("\n".join(risky_globs()))
         return 0
+    files = changed_files(a.repo_root, a.base, a.head, a.run_path)
+    print(f"==> changed files that will NOT be run (only {' '.join(a.run_path)} go into the sandbox):")
+    for path in [show_path(f["path"]) for f in files if not f["in_run_paths"]] or ["(none)"]:
+        print(f"  {path}")
+    print("\n==> hidden text in the PR (invisible or bidi Unicode, off-screen code, HTML comments):")
     findings, notes = scan(a.repo_root, a.base, a.head, a.github, a.pr)
     for n in notes:
         print(f"  note: {n}")
@@ -312,7 +383,7 @@ def main(argv=None) -> int:
             print(f"      {ex}")
     if a.json:
         with open(a.json, "w") as fh:
-            json.dump(findings, fh, indent=1)
+            json.dump({"findings": findings, "files": files}, fh, indent=1)
     return 0
 
 

@@ -7,12 +7,17 @@ stripped before anything is printed to a terminal or written as Markdown.
 
 Usage:
     python -I -m diffcage.analyze snapshot DIR OUT.json
-    python -I -m diffcage.analyze report --strace LOG [--audit LOG] --home HOME --src-root /work \
-        [--allow-root PATH ...] [--allow-file allow.json] [--canaries canaries.json] \
-        [--triage triage.json] [--home-before A.json --home-after B.json] \
+    python -I -m diffcage.analyze report [--strace LOG] [--audit LOG] --home HOME --src-root /work \
+        --run-path PATH [--run-path PATH ...] [--allow-root PATH ...] [--allow-file allow.json] \
+        [--canaries canaries.json] [--triage triage.json] [--home-before A.json --home-after B.json] \
         [--markdown OUT.md] [--json OUT.json] [--fail-on high]
 
-Exit status of `report`: 0 if nothing at or above --fail-on was found, 2 otherwise.
+Every report also says what was watched and what wasn't, whatever its findings: a run with none
+is not a verdict on the code.
+
+Exit status of `report`: 0 if nothing at or above --fail-on was found, 2 if something was, 1 if
+the sandboxed Python never started. Only findings count: what the report lists for you to read
+never changes it.
 """
 import argparse
 import ast
@@ -24,10 +29,17 @@ import sys
 from collections import defaultdict
 
 from diffcage.canaries import variants as canary_variants
+from diffcage.triage import show_path
 
 CRITICAL, HIGH, MEDIUM, LOW = "CRITICAL", "HIGH", "MEDIUM", "LOW"
 SEVERITIES = [CRITICAL, HIGH, MEDIUM, LOW]
 RANK = {s: i for i, s in enumerate(SEVERITIES)}
+
+# Said in report.md and in the terminal summary. Nothing here may read as "this PR is safe".
+NOT_A_VERDICT = ("This is what diffcage saw the code do in one sandboxed run, not a verdict on it. "
+                 "Reading the diff is still your job.")
+NOTHING_SEEN = "Nothing the analyzer looks for was seen in the code that ran."
+LIMITS_URL = "https://github.com/qlustered/diffcage/blob/master/docs/how-it-works.md#limits"
 
 # Relative to $HOME. Reading these (or trying to) is never needed to run a test suite.
 SECRET_HOME_PATHS = [
@@ -124,6 +136,12 @@ def clean(text, limit=400):
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+def clean_path(path):
+    """A file name on one line, made safe like clean() but never cut short: its end says what it is."""
+    path = show_path(path)
+    return clean(path, limit=len(path))
+
+
 def unescape(s):
     try:
         raw = s.encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1")
@@ -158,7 +176,7 @@ def benign_exec(argv, patterns=KNOWN_BENIGN_EXEC):
 
 
 class Analyzer:
-    def __init__(self, home, src_root, allow_roots, allow=(), canaries=None):
+    def __init__(self, home, src_root, allow_roots, allow=(), canaries=None, run_paths=()):
         self.home = os.path.normpath(home)
         self.src_root = os.path.normpath(src_root)
         self.allow_roots = [os.path.normpath(r) for r in allow_roots if r]
@@ -184,8 +202,11 @@ class Analyzer:
                 self.canaries.setdefault(form, name)
         self.findings = {}  # key -> finding
         self.executed = defaultdict(int)
+        self.traced = False  # strace was on
         self.python_execs = 0
         self.audit_starts = 0
+        self.run_paths = list(run_paths)  # what was copied into the sandbox
+        self.changed_files = None  # the PR's, from the triage. None: `diffcage run`, which has no diff
         self.unexpected_paths = defaultdict(int)
 
     # ---------- findings ----------
@@ -300,6 +321,7 @@ class Analyzer:
 
     # ---------- strace ----------
     def feed_strace(self, lines):
+        self.traced = True
         pending = {}
         armed = False  # ignore bwrap's own setup (mounts, unshare...) before the sandboxed command starts
         for line in lines:
@@ -522,9 +544,11 @@ class Analyzer:
             return
 
     # ---------- triage ----------
-    def feed_triage(self, findings):
-        """Hidden-text findings from the diff triage (diffcage.triage scan)."""
-        for f in findings if isinstance(findings, list) else []:
+    def feed_triage(self, triage):
+        """The diff triage (diffcage.triage scan): hidden-text findings, and the PR's changed files."""
+        # No defaults: without the file list the report would say there was no diff, so fail instead.
+        self.changed_files = list(triage["files"])
+        for f in triage["findings"]:
             if not isinstance(f, dict) or f.get("severity") not in RANK:
                 continue
             for example in (f.get("examples") or [None])[:3]:
@@ -551,11 +575,59 @@ class Analyzer:
     def sorted_findings(self):
         return sorted(self.findings.values(), key=lambda f: (RANK[f["severity"]], f["category"], f["detail"]))
 
+    def not_run(self):
+        """The PR's changed files that never went into the sandbox."""
+        return [f["path"] for f in self.changed_files or [] if not f["in_run_paths"]]
+
+    def coverage(self, listed):
+        """What was watched and what wasn't, as (label, text) pairs for both reports. `listed` says
+        where the files that were not run are listed."""
+        watched = "the code this test run executed"
+        if not self.traced:  # then the hook was there: main() stops when neither was
+            watched += (". While it ran, only the audit hook was watching (`--no-strace`). The hook runs inside "
+                        "the same Python process, so code can get around it, and it doesn't see what programs "
+                        "other than Python do.")
+        elif not self.audit_starts:
+            watched += (", with strace from outside the sandbox. The audit hook inside Python left no start "
+                        "record, so don't count on it having watched.")
+        else:
+            watched += ", with strace from outside the sandbox and the audit hook inside Python."
+
+        run_paths = ", ".join(f"`{clean_path(p)}`" for p in self.run_paths)
+        if self.changed_files is None:
+            not_run = (f"everything else in the directory. Only the run paths ({run_paths}) were copied into the "
+                       "sandbox. There is no diff here, so this report can't say which changed files that left out.")
+        else:
+            count = f"{len(self.not_run())} of the PR's {len(self.changed_files)} changed files"
+            if self.not_run():
+                not_run = f"{count}. They are outside the run paths ({run_paths}) and are listed {listed}."
+            else:
+                not_run = (f"{count}: all are inside the run paths ({run_paths}). Being copied into the sandbox "
+                           "doesn't mean the tests executed them.")
+        return [
+            ("Watched", watched),
+            ("Not watched", "code the tests didn't reach, and anything that waits for another time, machine or "
+                            "trigger."),
+            ("Not run", not_run),
+            ("Limits", f"the monitoring doesn't see everything, and code can tell it is in a sandbox: {LIMITS_URL}"),
+        ]
+
+    def pointers(self):
+        """The blocks under "For you to read", as (title, lines). They are not findings: no severity,
+        and no effect on the exit status or findings.json. Lines must be safe to print."""
+        blocks = []
+        if self.not_run():
+            # All of them: a cap would let a PR push a file off the list.
+            blocks.append(("Changed files that were not run:", [clean_path(p) for p in self.not_run()]))
+        return blocks
+
     def text_report(self):
         out = []
         findings = self.sorted_findings()
         counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
         out.append("diffcage: " + ", ".join(f"{counts[s]} {s}" for s in SEVERITIES))
+        if not findings:
+            out.append(f"  {NOTHING_SEEN}")
         for f in findings:
             out.append(f"  [{f['severity']:8}] {f['category']:20} {clean(f['detail'], 200)}"
                        f"  x{f['count']} via {'+'.join(sorted(f['sources']))}")
@@ -564,25 +636,37 @@ class Analyzer:
         if self.executed:
             out.append("Programs executed (other than python):")
             out.extend(f"  {clean(k, 200)}  x{v}" for k, v in sorted(self.executed.items()))
+        # Last, so it's what is left on screen. The triage already printed the files that were not run.
+        out += ["", NOT_A_VERDICT]
+        out += [f"  {label}: {text.replace('`', '')}" for label, text in self.coverage("in report.md")]
         return "\n".join(out)
 
     def markdown_report(self):
         findings = self.sorted_findings()
         counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-        out = ["## diffcage report", "",
+        out = ["## diffcage report", "", NOT_A_VERDICT, "",
                "| " + " | ".join(SEVERITIES) + " |", "|" + "---|" * len(SEVERITIES),
-               "| " + " | ".join(str(counts[s]) for s in SEVERITIES) + " |", ""]
-        if not findings:
-            out.append("No suspicious behaviour was observed.")
-            return "\n".join(out)
-        out.append("Details contain text the PR controls. They are shown verbatim in code blocks.")
-        out.append("")
-        out.append("```text")
-        for f in findings:
-            out.append(f"[{f['severity']}] {f['category']}: {clean(f['detail'], 200)}  x{f['count']}")
-            for ex in f["examples"]:
-                out.append(f"    e.g. {clean(ex, 250)}")
-        out.append("```")
+               "| " + " | ".join(str(counts[s]) for s in SEVERITIES) + " |", "",
+               "### What was watched", ""]
+        out += [f"- **{label}:** {text}" for label, text in self.coverage('under "For you to read"')]
+        out += ["", "### Findings", ""]
+        if findings:
+            out.append("Details contain text the PR controls. They are shown verbatim in code blocks.")
+            out.append("")
+            out.append("```text")
+            for f in findings:
+                out.append(f"[{f['severity']}] {f['category']}: {clean(f['detail'], 200)}  x{f['count']}")
+                for ex in f["examples"]:
+                    out.append(f"    e.g. {clean(ex, 250)}")
+            out.append("```")
+        else:
+            out.append(NOTHING_SEEN)
+        pointers = self.pointers()
+        if pointers:
+            out += ["", "### For you to read", "",
+                    "Pointers, not findings: they have no severity and never change the exit status."]
+        for title, lines in pointers:
+            out += ["", title, "", "```text", *lines, "```"]
         return "\n".join(out)
 
     def json_report(self):
@@ -624,10 +708,11 @@ def main(argv=None):
     rep.add_argument("--audit")
     rep.add_argument("--home", required=True)
     rep.add_argument("--src-root", default="/work")
+    rep.add_argument("--run-path", action="append", required=True, help="path copied into the sandbox. Repeatable")
     rep.add_argument("--allow-root", action="append", default=[])
     rep.add_argument("--allow-file", help="JSON list of [tool.diffcage] allow entries")
     rep.add_argument("--canaries", help="canaries.json written by diffcage.canaries")
-    rep.add_argument("--triage", help="hidden-text findings from diffcage.triage scan")
+    rep.add_argument("--triage", help="JSON from diffcage.triage scan. Leave out only if there is no diff")
     rep.add_argument("--home-before")
     rep.add_argument("--home-after")
     rep.add_argument("--markdown")
@@ -641,8 +726,10 @@ def main(argv=None):
 
     allow = [e for e in load_json(args.allow_file, []) if isinstance(e, dict)]
     canaries = load_json(args.canaries, {}).get("values", {})
-    analyzer = Analyzer(args.home, args.src_root, args.allow_root, allow, canaries)
-    analyzer.feed_triage(load_json(args.triage, []))
+    analyzer = Analyzer(args.home, args.src_root, args.allow_root, allow, canaries, args.run_path)
+    if args.triage is not None:
+        with open(args.triage, encoding="utf-8") as fh:  # not load_json: a missing file must not read as "no diff"
+            analyzer.feed_triage(json.load(fh))
     if args.strace:
         with open(args.strace, encoding="utf-8", errors="backslashreplace") as fh:
             analyzer.feed_strace(fh)

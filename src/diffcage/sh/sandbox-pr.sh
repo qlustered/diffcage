@@ -120,23 +120,15 @@ echo
 echo "==> changed files:"
 "${G[@]}" diff --no-color --no-ext-diff --no-renames --name-status "$MB" "$PR_REF" | sanitize | sed 's/^/  /'
 
-EXCLUDES=()
-for p in "${RUN_PATHS[@]}"; do EXCLUDES+=(":(exclude,literal)$p" ":(exclude,glob)$p/**"); done
-echo
-echo "==> changed files that will NOT be run (only ${RUN_PATHS[*]} go into the sandbox):"
-NOT_RUN=$("${G[@]}" diff --no-color --no-ext-diff --no-renames --name-only "$MB" "$PR_REF" \
-    -- . "${EXCLUDES[@]}" | sanitize)
-if [[ -n $NOT_RUN ]]; then sed 's/^/  /' <<<"$NOT_RUN"; else echo "  (none)"; fi
-
 TMP_FILES=()
 cleanup() { rm -rf "${TMP_FILES[@]}"; }
 trap cleanup EXIT
 TRIAGE=$(mktemp "${TMPDIR:-/tmp}/diffcage-$NAME-pr-$PR-triage.XXXXXX")
 TMP_FILES+=("$TRIAGE")
 echo
-echo "==> hidden text in the PR (invisible or bidi Unicode, off-screen code, HTML comments):"
+# Prints the changed files that will not be run and the hidden text, and saves both for the report.
 "$PY" -I -m diffcage.triage scan --repo-root "$REPO" --from "$MB" --to "$PR_REF" \
-    ${GITHUB:+--github "$GITHUB" --pr "$PR"} --json "$TRIAGE"
+    "${RUN_PATHS[@]/#/--run-path=}" ${GITHUB:+--github "$GITHUB" --pr "$PR"} --json "$TRIAGE"
 
 RISKY_FILES=$("${G[@]}" diff --no-color --no-ext-diff --no-renames --name-only "$MB" "$PR_REF" -- "${RISKY[@]}" | sanitize)
 echo

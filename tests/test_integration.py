@@ -63,14 +63,31 @@ def trusted(tmp_path_factory):
     return root
 
 
-def run(trusted, src, out):
+def run(trusted, src, out, *options):
     return subprocess.run([sys.executable, "-m", "diffcage.cli", "-C", str(trusted), "run", str(src),
-                           "--out", str(out)], capture_output=True, text=True, timeout=600)
+                           "--out", str(out), *options], capture_output=True, text=True, timeout=600)
+
+
+def both_reports(proc, out):
+    """report.md and what the terminal showed, without the Markdown so one check fits both."""
+    markdown = (out / "report" / "report.md").read_text()
+    return [report.replace("**", "").replace("`", "") for report in (markdown, proc.stdout)]
+
+
+def check_says_what_was_watched(proc, out):
+    for report in both_reports(proc, out):
+        assert "not a verdict on it" in report
+        assert ("Watched: the code this test run executed, with strace from outside the sandbox and the audit hook "
+                "inside Python.") in report
+        assert "Not watched: code the tests didn't reach" in report
+        assert "Only the run paths (victim, tests) were copied into the sandbox." in report
+        assert "how-it-works.md#limits" in report
 
 
 def test_clean_code_passes(trusted, tmp_path):
     proc = run(trusted, trusted, tmp_path / "out")
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
+    check_says_what_was_watched(proc, tmp_path / "out")
     findings = json.loads((tmp_path / "out" / "report" / "findings.json").read_text())
     assert not [f for f in findings if f["severity"] != "LOW"]
 
@@ -81,9 +98,29 @@ def test_credential_theft_is_caught(trusted, tmp_path):
     (src / "tests" / "conftest.py").write_text(EVIL_CONFTEST)
     proc = run(trusted, src, tmp_path / "out")
     assert proc.returncode == 2, proc.stdout[-3000:] + proc.stderr[-2000:]
+    check_says_what_was_watched(proc, tmp_path / "out")
     findings = json.loads((tmp_path / "out" / "report" / "findings.json").read_text())
     got = {(f["severity"], f["category"]) for f in findings}
     assert ("CRITICAL", "credentials") in got
     assert ("HIGH", "network") in got
     cred = next(f for f in findings if f["category"] == "credentials" and "audit" in f["sources"])
     assert any(e.startswith("tests/conftest.py:") for e in cred["examples"])
+
+
+def test_failing_tests_exit_1(trusted, tmp_path):
+    src = tmp_path / "pr"
+    shutil.copytree(trusted, src, ignore=shutil.ignore_patterns(".git"))
+    (src / "tests" / "test_add.py").write_text(TEST.replace("== 3", "== 4"))
+    # --tb=native: for its own tracebacks pytest resolves the path of every loaded module, one of
+    # which is the audit hook in /opt/diffcage, and the analyzer reports the lstat("/opt") as HIGH.
+    proc = run(trusted, src, tmp_path / "out", "--", "--tb=native")
+    assert proc.returncode == 1, proc.stdout[-3000:] + proc.stderr[-2000:]
+    check_says_what_was_watched(proc, tmp_path / "out")  # so it's the tests that failed, not the run
+
+
+def test_no_strace_says_only_the_hook_was_watching(trusted, tmp_path):
+    proc = run(trusted, trusted, tmp_path / "out", "--no-strace")
+    assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-2000:]
+    for report in both_reports(proc, tmp_path / "out"):
+        assert "While it ran, only the audit hook was watching (--no-strace)." in report
+        assert "strace from outside" not in report
