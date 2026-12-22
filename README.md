@@ -93,8 +93,9 @@ diffcage check 612
 5. **Monitoring.** strace from outside the sandbox; fake credentials in realistic formats in
    `$HOME` and the environment, recognised by value wherever they turn up; a Python audit hook
    that names the PR file and line behind each event; and a before/after hash of `$HOME`.
-6. **Report.** Findings ranked CRITICAL to LOW in `report.md` and `findings.json`. Exit status 2
-   means suspicious behaviour.
+6. **Report.** `report.md` says what was watched and what wasn't, ranks the findings CRITICAL to
+   LOW (also in `findings.json`), and lists the changed files that were not run, for you to read.
+   Exit status 2 means suspicious behaviour.
 
 Then, if you want a second opinion, `diffcage review 612` starts Claude Code on the PR and the
 report in a session that can read but not run, write or fetch anything.
@@ -140,9 +141,9 @@ Run `diffcage <command> --help` for the options.
 
 | | |
 |---|---|
-| 0 | the tests passed and nothing at or above `--fail-on` (default: high) was found |
+| 0 | the tests passed and nothing at or above `--fail-on` (default: high) was found. Only the code that ran was watched, so this doesn't mean the PR is safe |
 | 1 | the tests failed, or something went wrong |
-| 2 | **suspicious behaviour**: read `report.md` before you trust this PR |
+| 2 | **suspicious behaviour**: read `report.md` before you do anything else with this PR |
 
 `--monitor-only` makes the exit status reflect only the findings, for CI.
 

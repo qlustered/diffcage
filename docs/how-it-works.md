@@ -97,9 +97,21 @@ you name with `--config`).
      without the audit hook, other hidden text
    - **LOW:** informational, e.g. the standard library's own `file`/`uname` calls
 
+   `report.md` has these parts:
+   - **What was watched**, and what wasn't: whether strace and the audit hook were on, and how
+     many of the PR's changed files are outside your `run_paths` and were not run. It's there
+     whatever the findings are, and the terminal summary ends with the same lines.
+   - **Findings**, ranked as above. Only these can make the exit status 2, here or in
+     `diffcage branch`.
+   - **For you to read:** pointers, not findings. They have no severity and no effect on the exit
+     status or on `diffcage branch`. For now that is the list of changed files that were not run,
+     and the section is left out if there are none.
+
    Reports go to `report/` in the work dir that the output names
    (`$TMPDIR/diffcage-<project>-pr-<N>-<timestamp>/`): `report.md`, `findings.json`,
-   `strace.log`, the audit log, the triage findings and the raw pytest output.
+   `strace.log`, the raw pytest output, and `triage.json`, which holds the hidden-text findings
+   and the changed files (for each: its status, whether it is in the run paths, whether it is
+   binary, and the line numbers it adds). The audit log is next to it, in `audit/`.
 
 A clean run of your own test suite should have no MEDIUM or higher findings: check with
 `diffcage run .`. If your suite legitimately does something that trips a rule (numpy reading
@@ -112,7 +124,8 @@ rules to make a PR pass.
 
 The sandbox part on its own: runs the `run_paths` of any directory, with dependencies and
 pytest config from your checkout (`-C`). The CI monitor uses it on a PR checked out next to the
-base commit, and it's how you get your own suite's baseline.
+base commit, and it's how you get your own suite's baseline. There is no diff here, so the
+report says only that the run paths were copied, not which changed files that left out.
 
 ## Stale PRs: `diffcage merge <N>`
 
@@ -170,7 +183,8 @@ branch `pr-<N>` (`--name` to choose) at `refs/diffcage/<N>`, the commit the sand
 
 - It refuses unless a sandbox report exists for exactly that commit, and the run finished. If
   the report has findings at MEDIUM or above, it stops with exit status 2 until you pass
-  `--yes`.
+  `--yes`. Having a report is a precondition, not an approval of the PR: it covers only what the
+  test run executed, so read the diff before you build on the branch.
 - It asks GitHub for the PR's current head and warns if the PR has changed since the check. The
   branch is still the checked commit, but a push on top of it would be rejected.
 - It doesn't switch to the branch. A checkout puts the PR's files in your working tree, where
@@ -272,8 +286,10 @@ run commands", "can reach the network" and "has your credentials":
 - bwrap shares the host kernel. It stops the realistic attacks (credential theft,
   exfiltration, persistence) but not a kernel exploit. For that level, run diffcage inside a
   throwaway VM.
-- Code in the PR that the tests don't execute (docs, benchmarks, `noxfile.py`) is not
-  monitored. It's listed under "will NOT be run" so you can read it.
+- Code in the PR that the tests don't execute is not monitored. Changed files outside the run
+  paths (docs, benchmarks, `noxfile.py`) are listed under "will NOT be run" before the run, and
+  under "For you to read" in the report, so you can read them. Changed code inside the run paths
+  that the tests don't reach isn't listed.
 - The monitoring can be evaded. The audit hook runs inside the sandboxed process, so code can
   start Python without it or change its log. diffcage reports the usual ways of skipping the
   hook and a log that is missing or damaged, but not every edit to it. strace doesn't depend on
