@@ -5,6 +5,16 @@ credentials or a way out. **Trust the diff, not the author.**
 
 > Status: alpha. Linux only. Python projects that use uv and pytest.
 
+Review bots read a PR's diff on their servers and CI runs its tests on a throwaway runner, but
+neither is there when the PR's code has to run on your own machine, next to your real
+credentials: that is the gap diffcage fills.
+
+**You don't need it if you never run PR code locally.** CI on the fork's pull request plus a
+careful read of the diff covers you. And it doesn't replace that read: the sandbox contains the
+code, but
+[a clean report](https://github.com/qlustered/diffcage#what-a-clean-report-means) doesn't mean
+the PR is safe.
+
 ## Where it fits
 
 Running a PR's tests runs the PR's code: its `conftest.py`, every module the tests import, and
@@ -52,10 +62,6 @@ that are easy to get wrong when you set that up by hand:
   the machine is.
 - People who review PRs with a local coding agent, where the PR's config files and hidden text
   are part of the attack.
-
-It is not for you if you never run PR code locally (CI on the fork's pull request plus a
-careful read of the diff covers you), or if your project isn't Python with uv and pytest on
-Linux.
 
 ### What a clean report means
 
@@ -191,15 +197,17 @@ Both are explained in [docs/how-it-works.md](https://github.com/qlustered/diffca
 
 - **A sandbox is not a verdict.** Only code that runs is observed. A payload that waits for a
   date, checks for CI or a sandbox, or sits on a branch the tests don't reach stays quiet.
-  diffcage flags common checks such as reading `TracerPid`, but code has other ways to tell it
-  is in a sandbox, so reading the diff still matters, which is why triage comes first.
+  diffcage flags some of those checks, such as reading `/proc/self/status`, but code has
+  [many other ways](https://github.com/qlustered/diffcage/blob/master/docs/how-it-works.md#limits)
+  to tell it is in the sandbox, so reading the diff still matters, which is why triage comes
+  first.
 - **bwrap shares the host kernel.** It stops credential theft, exfiltration and persistence. It
   does not stop a kernel exploit. For that, run diffcage inside a throwaway VM.
 - **Tests that need the network fail.** There is no network at all inside the sandbox.
 - **Only Linux.** On macOS, run it in a Linux VM (Lima, OrbStack) or rely on the CI monitor.
 - **An AI review is not a gate.** `diffcage review` keeps the agent away from running code,
-  the network and edits, but text in a PR can still try to mislead it. The triage, the risky
-  diffs and the sandbox report are the gate.
+  the network and edits, but text in a PR can still try to mislead it. The gate is you, reading
+  the diff. The triage and the sandbox report show you where to look first.
 
 ## Use it alongside
 

@@ -1,7 +1,12 @@
 # How diffcage works
 
 Running a PR's tests means running the PR's code. diffcage lets you do that without handing it
-your SSH keys, PyPI token or shell config, and tells you if it tried.
+your SSH keys, PyPI token or shell config: the code runs in a sandbox that has none of them and
+no network. That containment is what protects you.
+
+diffcage also watches the code and reports what it saw. Treat that part as a tripwire: it
+catches code that wasn't written to hide from it. A clean report means nothing was seen, not
+that the PR is safe (see [Limits](#limits)).
 
 Everything starts from **your own trusted checkout** of the project. diffcage never checks out
 a PR, and it reads its settings, lockfile and pytest config only from your checkout (or a file
@@ -46,16 +51,19 @@ you name with `--config`).
    fail at import. Either test it as written with `--deps-from merge-base` (the lockfile and
    pytest config then come from the commit of *your* branch the PR was built on, which is still
    your history, not the PR's), or bring it up to date with `diffcage merge`.
-4. **Sandbox** (bubblewrap):
+4. **Sandbox** (bubblewrap). This is the part that holds whether or not the code hides what it
+   does:
    - no network: an empty network namespace, not even DNS
    - its own PID, IPC and UTS namespaces, and no controlling terminal (`--new-session` blocks
      `TIOCSTI` keystroke injection)
    - read-only `/usr`, interpreter and venv
    - a throwaway `$HOME`, mounted at your real home path
-   - writable: only the copied sources, `/tmp` and `/var/tmp`
+   - none of your files are writable: writes go to the copied sources, the throwaway `$HOME`,
+     the audit log, or in-memory filesystems such as `/tmp`
    - `env -i` comes first, so neither strace, bwrap nor the sandbox ever sees your real
      environment
-5. **Monitoring.** Three independent signals:
+5. **Monitoring.** The tripwire. It adds no protection of its own, and code that notices the
+   sandbox and stays quiet doesn't set it off. Three independent signals:
    - **strace**, from outside the sandbox, so the code can't tamper with it. Every file,
      network, process and privileged syscall made by every process in the sandbox, including
      attempts that fail.
@@ -84,8 +92,8 @@ you name with `--config`).
      sandbox dirs, reads of other users' files, `/proc/*/environ`, `ptrace`/`mount`/`bpf`,
      dangerous pickles, hidden bidi or tag characters in the diff
    - **MEDIUM:** other `$HOME` access, `ctypes`/`exec` from PR code, reading
-     `/proc/self/status` (how code finds out it's being traced), Python started without the
-     audit hook, other hidden text
+     `/proc/self/status` (where code looks for a tracer or a seccomp filter), Python started
+     without the audit hook, other hidden text
    - **LOW:** informational, e.g. the standard library's own `file`/`uname` calls
 
    Reports go to `report/` in the work dir that the output names
@@ -230,15 +238,36 @@ run commands", "can reach the network" and "has your credentials":
   hooks that run shell commands, and its `CLAUDE.md`/`AGENTS.md` become instructions. Review
   from your own checkout with `gh pr diff <N>`, so the PR's files are only ever read as data.
 - **Don't use auto or bypass modes on outside PRs.** `diffcage review` turns them off.
-- **An agent saying "this PR is safe" is not a gate.** The risk labels, the risky-file diff and
-  the sandbox report are.
+- **An agent saying "this PR is safe" is not a gate**, and neither is a clean sandbox report. The
+  gate is you, reading the diff. The risk labels, the risky-file diff and the report's findings
+  show you where to look first.
 
 ## Limits
 
-- Code can behave differently when it detects a sandbox or CI. That's why the sandbox mirrors a
-  developer machine (real `$HOME` path, user name, hostname, credentials in real formats), but
-  no dynamic analysis proves the absence of malice. Only code that runs is observed. A payload
-  behind a date check or a rare branch can stay quiet. Reading the diff still matters.
+- Only code that runs is observed. A payload behind a date check or a rare branch can stay
+  quiet, and no dynamic analysis proves the absence of malice. Reading the diff still matters.
+- **Code can tell it is in the sandbox**, and then behave. The user name, the hostname, the
+  `$HOME` path and the formats of the fake credentials match a real machine, but little else
+  does:
+  - **Names:** the `DIFFCAGE_*` environment variables, `/opt/diffcage` on `sys.path`, the sources
+    in `/work`, and a venv under `~/.cache/diffcage`.
+  - **Processes:** pid 1 is `bwrap`, with the sandbox's options on its command line. The test
+    run is pid 2, and none of your other processes are there.
+  - **Mounts:** `/proc/self/mountinfo` shows the host path of every bind mount, including the
+    work dir (`diffcage-<project>-pr-<N>-...`).
+  - **User namespace:** `/proc/self/uid_map` maps one user ID instead of the full range.
+  - **Network:** `lo` is the only interface, and no name resolves, not even `localhost`.
+  - **Files:** `/etc` holds about four files, and `$HOME` holds credentials for many services
+    but no projects.
+  - **Environment:** GitHub Actions OIDC variables are set, but `CI` and `GITHUB_ACTIONS` aren't.
+  - **Tracing:** `TracerPid` in `/proc/self/status` reads 0, because strace runs outside the PID
+    namespace. But the same file shows strace's seccomp filter (`Seccomp: 2`), and traced system
+    calls are measurably slower.
+
+  Looking up a name or listing the network interfaces is reported as HIGH, and reading
+  `/proc/self/status` as MEDIUM. Most of the other checks, such as reading the environment,
+  `/proc/1/cmdline` or `/proc/self/mountinfo`, aren't reported. The list isn't complete either,
+  so assume that code written to look for a sandbox will find this one.
 - bwrap shares the host kernel. It stops the realistic attacks (credential theft,
   exfiltration, persistence) but not a kernel exploit. For that level, run diffcage inside a
   throwaway VM.
