@@ -59,7 +59,7 @@ dev = [
     # Last release without Requires-Python <3.15; Pants/pex enforces that cap, uv does not.
     "graphifyy[sql]==0.9.105",
     "ruff==0.17.8",
-    "maturin==1.16.0",
+    "maturin==1.17.0",
     "pre-commit==4.7.0",
 ]
 
